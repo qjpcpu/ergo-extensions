@@ -6,7 +6,7 @@
 - `ActorRouter` binds one session to a node instance and decorates Actor, Supervisor, and Pool behaviors.
 - `AddressBook` delegates actor resolution to the router and maintains the topology snapshot for placement.
 - `membership` publishes topology from registrar events and refreshes.
-- `daemon` coordinates recovery; `cron` distributes scheduler shards using that topology.
+- `daemon` coordinates recovery; `cron` distributes minute-level recurring and one-shot scheduler shards using session-backed leases.
 
 ## Session and actor lifecycle
 
@@ -65,3 +65,12 @@ The backend must atomically check sessions and compare owners, return remaining 
 `MemoryActorRoutePersistence` implements this contract for one process using a mutex and indexed expiration heap. Updating TTL replaces the existing heap entry, so repeated session renewal and same-owner registration retain bounded expiration metadata. A bounded background sweep reclaims unread records.
 
 Recovery throughput follows task capacity and worker completion. Scanner batches yield through self-messages, and capacity release resumes pending work. Persistence concurrency remains bounded by the sixteen I/O workers per daemon.
+
+## Distributed cron scheduling
+
+`v2/system/cron` runs one state-owning `Process` actor (`extensions_cron`) per node with monitored local I/O actors (`leaseWorker`, `scanWorker` pool, `syncWorker` pool, and pull-mode `dispatchWorker` pool). Storage is abstracted behind a backend-agnostic `cron.Store` (`LeaseStore`, `RecurringStore`, `OnceStore`) plus an optional `cron.CompactableStore` for non-TTL/non-partitioned backends.
+
+- **Session-driven sharding**: Each node maintains one storage session via `TouchSession` (`O(1)` renewal per node) and builds a consistent-hash ring directly from `ActiveOwners` returned by `TouchSession`. Shards (`ShardCount`, default `4096`) are acquired, watermarked (`AdvanceSlots`), and released (`ReleaseShards`, grouped by exact `last_slot`) in bounded batches (`ShardOpBatchSize`, default `200`). Reaching the local session deadline or `ErrSessionLost` drops all local shards, stops new dispatches, allocates a fresh `OwnerID`, and reopens a session.
+- **Recurring jobs**: Cold loads anchor per-shard change cursors (`AnchorShards`), paginate active jobs in `(Shard, ID)` keyset order via `ScanRecurring` with rate limiting, catch up via `PollRecurringChanges`, and activate shards progressively into a compact per-shard indexed min-heap (`~168 B/job` for 1M jobs, zero-allocation pop/reschedule). Steady-state firing performs zero recurring DB scans and syncs mutations via `PollRecurringChanges`.
+- **One-shot jobs & minute slots**: Both recurring and one-shot jobs operate on UTC minute slots (`slot = UnixSec / 60`) with fixed `Skip` misfire semantics. One-shot jobs are never cached in memory; at each minute boundary `syncWorker` streams `ScanDueOnce(slot)` in keyset order with zero DB writes on trigger. A shard's `last_slot` advances only after both its recurring heap is drained for `slot` and `ScanDueOnce(slot)` finishes for that shard.
+- **Delivery & backpressure**: `TargetLocalProcess` dispatches directly from the scheduler actor; `TargetActorRoute` (and custom triggers) pass through a bounded item-level ring buffer (`MaxPendingDispatches`) to pull-mode `dispatchWorker` actors that deduplicate `RouteLocator.Locate` per unique target per batch and enforce `min(now+DispatchTimeout, sessionDeadline)`. Delivery is best-effort.

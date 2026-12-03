@@ -59,8 +59,9 @@ type Node interface {
 	Topology() Topology
 }
 
-type CronJob = cronpkg.JobSpec
-type CronSource = cronpkg.Source
+type CronStore = cronpkg.Store
+type CronRecurringJob = cronpkg.RecurringJob
+type CronOnceJob = cronpkg.OnceJob
 type CronSchedulerOptions = cronpkg.SchedulerOptions
 
 type SimpleNodeOptions struct {
@@ -79,7 +80,7 @@ type SimpleNodeOptions struct {
 	NodeForwardWorker    int64                                         // Worker count for forwarding calls/sends. Defaults to 128 to keep hot forwarding paths from stalling on slow lookups or remote calls.
 	LogLevel             gen.LogLevel                                  // Node log level.
 	DefaultLogOptions    gen.DefaultLoggerOptions                      // Default logger configuration.
-	CronSource           CronSource                                    // Managed cron source composed of a job provider and a state KV store.
+	CronStore            CronStore                                     // Distributed cron storage backend (sessions, shard ownership, recurring & one-shot jobs).
 	CronSchedulerOptions CronSchedulerOptions                          // Cron scheduler options.
 	MembershipOptions    system.MembershipOptions                      // Membership refresh, debounce, and retry timing.
 	DaemonOptions        system.DaemonOptions                          // Daemon recovery and retry timing options.

@@ -169,7 +169,7 @@ Pod readiness does not remove a node from the registrar. The application must st
 
 ## Cron and migration
 
-Supply `CronSource` and `CronSchedulerOptions` through `SimpleNodeOptions`. Use a shared production `cron.KVStore` for scheduler state. See [v2/docs/ARCHITECTURE.md](v2/docs/ARCHITECTURE.md).
+Supply `CronStore` (`cron.Store`, optionally implementing `cron.CompactableStore`) and `CronSchedulerOptions` through `SimpleNodeOptions`. `cron.NewMemoryStore()` provides an in-memory backend for local development and tests. The scheduler supports minute-level 5-field recurring jobs (`cron.RecurringJob`) and one-shot scheduled jobs (`cron.OnceJob`) with fixed `Skip` misfire semantics, session-driven shard leasing, and best-effort local or `ActorRoutes` delivery. See [v2/docs/ARCHITECTURE.md](v2/docs/ARCHITECTURE.md).
 
 v1 imports remain available at the root module. In v2, durable route persistence and decorators replace whereis registration; `ActorRoutes().Locate` resolves actors and `Topology()` exposes placement. New callers must supply their registrar explicitly.
 

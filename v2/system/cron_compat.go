@@ -8,4 +8,8 @@ const (
 	CronJobLocationBeijing = "Asia/Shanghai"
 )
 
-type CronJob = cronpkg.JobSpec
+type (
+	CronStore        = cronpkg.Store
+	CronRecurringJob = cronpkg.RecurringJob
+	CronOnceJob      = cronpkg.OnceJob
+)

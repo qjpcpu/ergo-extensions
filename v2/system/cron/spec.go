@@ -1,46 +1,95 @@
 package cron
 
 import (
+	"bytes"
 	"fmt"
+	"math/bits"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
-type CompiledJob struct {
-	Spec     JobSpec
-	Schedule compiledSchedule
-}
+const (
+	flagDayWildcard uint8 = 1 << iota
+	flagDOWWildcard
+)
 
+var locationCache sync.Map // map[string]*time.Location
+
+// compiledSchedule is a compact, map-free 5-field cron schedule (32 bytes on 64-bit).
 type compiledSchedule struct {
-	location *time.Location
-	minute   fieldMatcher
-	hour     fieldMatcher
-	day      fieldMatcher
-	month    fieldMatcher
-	weekday  fieldMatcher
+	loc    *time.Location
+	minute uint64 // bits 0..59
+	hour   uint32 // bits 0..23
+	day    uint32 // bits 1..31
+	month  uint16 // bits 1..12
+	dow    uint8  // bits 0..6 (Sunday=0)
+	flags  uint8
 }
 
-type fieldMatcher struct {
-	values   map[int]struct{}
-	wildcard bool
+type compiledRecurring struct {
+	job      RecurringJob
+	schedule compiledSchedule
 }
 
-func compileJob(job JobSpec) (*CompiledJob, error) {
-	if job.ID == "" {
-		return nil, fmt.Errorf("cron job missing id")
+// SlotOf returns the minute slot (Unix seconds / 60) containing t.
+func SlotOf(t time.Time) int64 {
+	sec := t.UTC().Unix()
+	if sec >= 0 {
+		return sec / 60
 	}
-	if job.ShardKey == "" {
-		job.ShardKey = job.ID
+	return (sec - 59) / 60
+}
+
+// SlotTime returns the UTC start time (HH:MM:00) of minute slot.
+func SlotTime(slot int64) time.Time {
+	return time.Unix(slot*60, 0).UTC()
+}
+
+// OnceSlot maps a target execution time to its minute slot by rounding up to the minute boundary.
+func OnceSlot(runAt time.Time) int64 {
+	utc := runAt.UTC()
+	trunc := utc.Truncate(time.Minute)
+	if utc.Equal(trunc) {
+		return SlotOf(trunc)
 	}
-	if job.TriggerProcess == "" {
-		return nil, fmt.Errorf("cron job %s missing trigger process", job.ID)
+	return SlotOf(trunc) + 1
+}
+
+func loadLocationCached(name string) (*time.Location, error) {
+	if name == "" || name == LocationUTC {
+		return time.UTC, nil
 	}
-	schedule, err := compileSchedule(job.Schedule, job.Location)
+	if cached, ok := locationCache.Load(name); ok {
+		return cached.(*time.Location), nil
+	}
+	loc, err := time.LoadLocation(name)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("load cron location %q: %w", name, err)
 	}
-	return &CompiledJob{Spec: job, Schedule: schedule}, nil
+	actual, _ := locationCache.LoadOrStore(name, loc)
+	return actual.(*time.Location), nil
+}
+
+func compileRecurring(job RecurringJob) (compiledRecurring, error) {
+	if job.ID == "" {
+		return compiledRecurring{}, fmt.Errorf("cron job missing id")
+	}
+	if job.Target == "" {
+		return compiledRecurring{}, fmt.Errorf("cron job %s missing target", job.ID)
+	}
+	sched, err := compileSchedule(job.Schedule, job.Location)
+	if err != nil {
+		return compiledRecurring{}, err
+	}
+	// Clone payload on ingress to isolate internal state from caller mutations.
+	if len(job.Payload) > 0 {
+		job.Payload = bytes.Clone(job.Payload)
+	} else {
+		job.Payload = nil
+	}
+	return compiledRecurring{job: job, schedule: sched}, nil
 }
 
 func compileSchedule(spec string, location string) (compiledSchedule, error) {
@@ -48,67 +97,100 @@ func compileSchedule(spec string, location string) (compiledSchedule, error) {
 	if len(fields) != 5 {
 		return compiledSchedule{}, fmt.Errorf("invalid cron spec %q", spec)
 	}
-	loc := time.UTC
-	if location != "" {
-		loaded, err := time.LoadLocation(location)
-		if err != nil {
-			return compiledSchedule{}, fmt.Errorf("load cron location %q: %w", location, err)
-		}
-		loc = loaded
-	}
-	minute, err := parseField(fields[0], 0, 59)
+	loc, err := loadLocationCached(location)
 	if err != nil {
 		return compiledSchedule{}, err
 	}
-	hour, err := parseField(fields[1], 0, 23)
+	minuteMask, _, err := parseFieldMask(fields[0], 0, 59)
 	if err != nil {
 		return compiledSchedule{}, err
 	}
-	day, err := parseField(fields[2], 1, 31)
+	hourMask, _, err := parseFieldMask(fields[1], 0, 23)
 	if err != nil {
 		return compiledSchedule{}, err
 	}
-	month, err := parseField(fields[3], 1, 12)
+	dayMask, dayWild, err := parseFieldMask(fields[2], 1, 31)
 	if err != nil {
 		return compiledSchedule{}, err
 	}
-	weekday, err := parseField(fields[4], 0, 7)
+	monthMask, _, err := parseFieldMask(fields[3], 1, 12)
 	if err != nil {
 		return compiledSchedule{}, err
 	}
-	if _, ok := weekday.values[7]; ok {
-		delete(weekday.values, 7)
-		weekday.values[0] = struct{}{}
+	dowMask, dowWild, err := parseFieldMask(fields[4], 0, 7)
+	if err != nil {
+		return compiledSchedule{}, err
+	}
+	// Cron allows Sunday as both 0 and 7.
+	if dowMask&(1<<7) != 0 {
+		dowMask &^= 1 << 7
+		dowMask |= 1 << 0
+	}
+	var flags uint8
+	if dayWild {
+		flags |= flagDayWildcard
+	}
+	if dowWild {
+		flags |= flagDOWWildcard
 	}
 	return compiledSchedule{
-		location: loc,
-		minute:   minute,
-		hour:     hour,
-		day:      day,
-		month:    month,
-		weekday:  weekday,
+		loc:    loc,
+		minute: minuteMask,
+		hour:   uint32(hourMask),
+		day:    uint32(dayMask),
+		month:  uint16(monthMask),
+		dow:    uint8(dowMask),
+		flags:  flags,
 	}, nil
 }
 
+func (c compiledSchedule) NextSlot(afterSlot int64) (int64, bool) {
+	next, ok := c.Next(SlotTime(afterSlot))
+	if !ok {
+		return 0, false
+	}
+	return SlotOf(next), true
+}
+
 func (c compiledSchedule) Next(after time.Time) (time.Time, bool) {
-	start := after.In(c.location).Truncate(time.Minute).Add(time.Minute)
+	if c.minute == 0 || c.hour == 0 || c.day == 0 || c.month == 0 || c.dow == 0 {
+		return time.Time{}, false
+	}
+	loc := c.loc
+	if loc == nil {
+		loc = time.UTC
+	}
+	start := after.In(loc).Truncate(time.Minute).Add(time.Minute)
 	const maxMinutes = 366 * 24 * 60 * 5
 	limit := start.Add(maxMinutes * time.Minute)
 	for t := start; t.Before(limit); {
 		var next time.Time
 		switch {
-		case !c.month.match(int(t.Month())):
-			next = time.Date(t.Year(), t.Month()+1, 1, 0, 0, 0, 0, c.location)
+		case !c.matchMonth(int(t.Month())):
+			if nm, ok := nextSetBit(uint64(c.month), int(t.Month())+1, 12); ok {
+				next = time.Date(t.Year(), time.Month(nm), 1, 0, 0, 0, 0, loc)
+			} else {
+				firstMonth := bits.TrailingZeros16(c.month)
+				next = time.Date(t.Year()+1, time.Month(firstMonth), 1, 0, 0, 0, 0, loc)
+			}
 		case !c.matchesDay(t):
-			next = time.Date(t.Year(), t.Month(), t.Day()+1, 0, 0, 0, 0, c.location)
-		case !c.hour.match(t.Hour()):
-			next = t.Add(time.Duration(60-t.Minute()) * time.Minute)
-		case !c.minute.match(t.Minute()):
-			next = t.Add(time.Minute)
+			next = time.Date(t.Year(), t.Month(), t.Day()+1, 0, 0, 0, 0, loc)
+		case !c.matchHour(t.Hour()):
+			if nh, ok := nextSetBit(uint64(c.hour), t.Hour()+1, 23); ok {
+				next = t.Add(time.Duration((nh-t.Hour())*60-t.Minute()) * time.Minute)
+			} else {
+				next = t.Add(time.Duration((24-t.Hour())*60-t.Minute()) * time.Minute)
+			}
+		case !c.matchMinute(t.Minute()):
+			if nmin, ok := nextSetBit(c.minute, t.Minute()+1, 59); ok {
+				next = t.Add(time.Duration(nmin-t.Minute()) * time.Minute)
+			} else {
+				next = t.Add(time.Duration(60-t.Minute()) * time.Minute)
+			}
 		default:
 			return t.UTC(), true
 		}
-		// Recheck calendar fields at offset changes, including repeated DST hours.
+		// Recheck calendar fields at DST offset transitions, including repeated hours.
 		_, end := t.ZoneBounds()
 		if !end.IsZero() && end.Before(next) {
 			next = end.Truncate(time.Minute)
@@ -125,58 +207,89 @@ func (c compiledSchedule) Next(after time.Time) (time.Time, bool) {
 }
 
 func (c compiledSchedule) IsDueAt(t time.Time) bool {
-	return c.matches(t.In(c.location))
+	loc := c.loc
+	if loc == nil {
+		loc = time.UTC
+	}
+	return c.matches(t.In(loc))
 }
 
 func (c compiledSchedule) matches(t time.Time) bool {
-	return c.minute.match(t.Minute()) &&
-		c.hour.match(t.Hour()) &&
-		c.month.match(int(t.Month())) &&
+	return c.matchMinute(t.Minute()) &&
+		c.matchHour(t.Hour()) &&
+		c.matchMonth(int(t.Month())) &&
 		c.matchesDay(t)
 }
 
+func (c compiledSchedule) matchMinute(v int) bool {
+	return v >= 0 && v <= 59 && (c.minute&(1<<uint(v))) != 0
+}
+
+func (c compiledSchedule) matchHour(v int) bool {
+	return v >= 0 && v <= 23 && (c.hour&(1<<uint(v))) != 0
+}
+
+func (c compiledSchedule) matchMonth(v int) bool {
+	return v >= 1 && v <= 12 && (c.month&(1<<uint(v))) != 0
+}
+
+func (c compiledSchedule) matchDay(v int) bool {
+	return v >= 1 && v <= 31 && (c.day&(1<<uint(v))) != 0
+}
+
+func (c compiledSchedule) matchDOW(v int) bool {
+	return v >= 0 && v <= 6 && (c.dow&(1<<uint(v))) != 0
+}
+
 func (c compiledSchedule) matchesDay(t time.Time) bool {
-	dayMatches := c.day.match(t.Day())
-	weekdayMatches := c.weekday.match(int(t.Weekday()))
-	dayConstraintMatches := false
+	dayWild := (c.flags & flagDayWildcard) != 0
+	dowWild := (c.flags & flagDOWWildcard) != 0
 	switch {
-	case c.day.wildcard && c.weekday.wildcard:
-		dayConstraintMatches = true
-	case c.day.wildcard:
-		dayConstraintMatches = weekdayMatches
-	case c.weekday.wildcard:
-		dayConstraintMatches = dayMatches
+	case dayWild && dowWild:
+		return true
+	case dayWild:
+		return c.matchDOW(int(t.Weekday()))
+	case dowWild:
+		return c.matchDay(t.Day())
 	default:
-		dayConstraintMatches = dayMatches || weekdayMatches
+		return c.matchDay(t.Day()) || c.matchDOW(int(t.Weekday()))
 	}
-
-	return dayConstraintMatches
 }
 
-func (m fieldMatcher) match(v int) bool {
-	_, ok := m.values[v]
-	return ok
+func nextSetBit(mask uint64, from int, max int) (int, bool) {
+	if from > max {
+		return 0, false
+	}
+	shifted := mask >> uint(from)
+	if shifted == 0 {
+		return 0, false
+	}
+	pos := from + bits.TrailingZeros64(shifted)
+	if pos > max {
+		return 0, false
+	}
+	return pos, true
 }
 
-func parseField(expr string, min int, max int) (fieldMatcher, error) {
-	values := make(map[int]struct{}, max-min+1)
+func parseFieldMask(expr string, min int, max int) (uint64, bool, error) {
+	var mask uint64
 	wildcard := expr == "*"
 	for _, part := range strings.Split(expr, ",") {
 		part = strings.TrimSpace(part)
 		if part == "" {
-			return fieldMatcher{}, fmt.Errorf("invalid cron field %q", expr)
+			return 0, false, fmt.Errorf("invalid cron field %q", expr)
 		}
-		if err := addFieldValues(values, part, min, max); err != nil {
-			return fieldMatcher{}, err
+		if err := addFieldMask(&mask, part, min, max); err != nil {
+			return 0, false, err
 		}
 	}
-	if len(values) == 0 {
-		return fieldMatcher{}, fmt.Errorf("empty cron field %q", expr)
+	if mask == 0 {
+		return 0, false, fmt.Errorf("empty cron field %q", expr)
 	}
-	return fieldMatcher{values: values, wildcard: wildcard}, nil
+	return mask, wildcard, nil
 }
 
-func addFieldValues(values map[int]struct{}, expr string, min int, max int) error {
+func addFieldMask(mask *uint64, expr string, min int, max int) error {
 	step := 1
 	rangeExpr := expr
 	if strings.Contains(expr, "/") {
@@ -222,7 +335,7 @@ func addFieldValues(values map[int]struct{}, expr string, min int, max int) erro
 		return fmt.Errorf("cron field %q out of range", expr)
 	}
 	for value := start; value <= end; value += step {
-		values[value] = struct{}{}
+		*mask |= 1 << uint(value)
 	}
 	return nil
 }

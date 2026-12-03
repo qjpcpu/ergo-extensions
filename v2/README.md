@@ -50,7 +50,7 @@ See the repository [README](../README.md) for the full persistence contract, for
 - Node bootstrap and forwarding: `app.StartSimpleNode`, `ForwardSend`, `ForwardCall`, `ForwardSpawn`.
 - Business actor messaging: `app.NewCaller`, `Caller.Send`, `Caller.SendImportant`, `Caller.Call`. `Send` uses the process delivery settings; `SendImportant` explicitly confirms mailbox delivery, not business completion.
 - Daemons: `system.RegisterLauncher`, `system.NewSpawner` for custom bootstrap, `system.SingletonDaemon`.
-- Cron: `cron.JobSpec`, `cron.NewManagedSource`, `cron.SchedulerOptions`.
+- Cron: `cron.Store`, `cron.CompactableStore`, `cron.RecurringJob`, `cron.OnceJob`, `cron.NewMemoryStore`, `cron.SchedulerOptions`.
 
 ## License
 

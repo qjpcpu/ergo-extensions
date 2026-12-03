@@ -26,7 +26,7 @@ func newApp(book *system.AddressBook, router *system.ActorRouter, routes ActorRo
 func (app *simpleApp) Load(args ...any) (gen.ApplicationSpec, error) {
 	var members []gen.ApplicationMemberSpec
 	opts := system.ApplicationMemberSpecOptions{
-		CronSource:           app.opts.CronSource,
+		CronStore:            app.opts.CronStore,
 		CronSchedulerOptions: app.opts.CronSchedulerOptions,
 		ActorRouter:          app.router,
 		MembershipOptions:    app.opts.MembershipOptions,

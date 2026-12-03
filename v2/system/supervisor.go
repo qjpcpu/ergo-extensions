@@ -16,7 +16,7 @@ const MembershipProcess = membership.ProcessName
 type ApplicationMemberSpecOptions struct {
 	AddressBook          *AddressBook
 	ActorRouter          *ActorRouter
-	CronSource           cronpkg.Source
+	CronStore            cronpkg.Store
 	CronSchedulerOptions cronpkg.SchedulerOptions
 	MembershipOptions    membership.Options
 	DaemonOptions        daemon.Options
@@ -32,7 +32,7 @@ func ApplicationMemberSpec(opts ApplicationMemberSpecOptions) gen.ApplicationMem
 func FactorySystemSup(opts ApplicationMemberSpecOptions) gen.ProcessFactory {
 	return func() gen.ProcessBehavior {
 		sup := &systemSup{
-			cronSource:        opts.CronSource,
+			cronStore:         opts.CronStore,
 			cronOptions:       opts.CronSchedulerOptions,
 			router:            opts.ActorRouter,
 			membershipOptions: opts.MembershipOptions,
@@ -51,7 +51,7 @@ type systemSup struct {
 	act.Supervisor
 	book              *AddressBook
 	router            *ActorRouter
-	cronSource        cronpkg.Source
+	cronStore         cronpkg.Store
 	cronOptions       cronpkg.SchedulerOptions
 	membershipOptions membership.Options
 	daemonOptions     daemon.Options
@@ -86,7 +86,7 @@ func (sup *systemSup) Init(args ...any) (act.SupervisorSpec, error) {
 		},
 		{
 			Name:    CronJobProcess,
-			Factory: cronpkg.Factory(sup.cronSource, sup.cronOptions),
+			Factory: cronpkg.Factory(sup.cronStore, book, sup.cronOptions),
 		},
 	}
 
