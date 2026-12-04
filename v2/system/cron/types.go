@@ -112,6 +112,8 @@ type ShardChanges struct {
 }
 
 // PollChangesRequest polls incremental recurring job changes for owned shards.
+// Limit bounds the total number of changes returned across all shards; a shard with changes left
+// out by the limit must be reported with HasMore and its unchanged cursor rather than omitted.
 type PollChangesRequest struct {
 	Shards []ShardSyncCursor
 	Limit  int
@@ -177,7 +179,7 @@ type Store interface {
 // CompactableStore is an optional extension for backends that want the scheduler to drive periodic compaction.
 type CompactableStore interface {
 	// CompactOnce lets the backend reclaim one-shot jobs older than beforeSlot.
-	// Invoked periodically by the active owner of shard 0.
+	// Invoked periodically by the active owner of shard 0; it should reclaim the whole backlog within ctx.
 	CompactOnce(ctx context.Context, beforeSlot int64) error
 	// CompactChanges notifies the backend that shard's active owner has applied changes through appliedCursor.
 	CompactChanges(ctx context.Context, shard uint32, appliedCursor string) error
@@ -243,6 +245,7 @@ type Stats struct {
 	SessionRenewFailures uint64
 	SessionLosses        uint64
 	ResyncCount          uint64
+	InvalidRecurringJobs uint64
 }
 
 // SchedulerOptions configures distributed cron scheduling behavior.
@@ -289,7 +292,8 @@ func (o SchedulerOptions) WithDefaults() SchedulerOptions {
 		o.SessionTTL = 60 * time.Second
 	}
 	if o.SessionRenewInterval <= 0 {
-		o.SessionRenewInterval = 20 * time.Second
+		// Peers learn membership changes on renewal, so this bounds the handoff gap after a node leaves.
+		o.SessionRenewInterval = 5 * time.Second
 	}
 	if o.LeaseSafetyMargin <= 0 {
 		o.LeaseSafetyMargin = 5 * time.Second

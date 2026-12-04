@@ -524,8 +524,8 @@ func TestOnceJobOptionACutoffAndCrossMinuteLatePageDrop(t *testing.T) {
 	}
 }
 
-// Scenario 6: Bounded dispatch queue overflow & stalled DispatchWorker honoring deadline cancellation.
-func TestBoundedDispatchOverflowAndStalledLocateCancel(t *testing.T) {
+// Scenario 6: Bounded dispatch queue backpressure & stalled DispatchWorker honoring deadline cancellation.
+func TestBoundedDispatchBackpressureAndStalledLocateCancel(t *testing.T) {
 	clk := newTestClock(time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC))
 	slot0 := SlotOf(clk.Now())
 	store := NewMemoryStore().WithClock(clk.Now)
@@ -541,9 +541,11 @@ func TestBoundedDispatchOverflowAndStalledLocateCancel(t *testing.T) {
 	}
 
 	var locateCtxCanceled atomic.Int32
+	var locateCalls atomic.Int32
 	unblock := make(chan struct{})
 	loc := blockingLocator{
 		locate: func(ctx context.Context, key gen.Atom) (gen.PID, bool, error) {
+			locateCalls.Add(1)
 			select {
 			case <-ctx.Done():
 				locateCtxCanceled.Add(1)
@@ -558,7 +560,7 @@ func TestBoundedDispatchOverflowAndStalledLocateCancel(t *testing.T) {
 	schedPID, err := node.Spawn(Factory(store, loc, SchedulerOptions{
 		ShardCount:           1,
 		DispatchWorkers:      2,
-		MaxPendingDispatches: 10, // hard cap: 40 items -> at least 30 dropped immediately!
+		MaxPendingDispatches: 10, // 40 due items must flow through a 10-item queue without drops
 		DispatchTimeout:      150 * time.Millisecond,
 		SessionTTL:           60 * time.Second,
 		SessionRenewInterval: 200 * time.Millisecond,
@@ -574,17 +576,19 @@ func TestBoundedDispatchOverflowAndStalledLocateCancel(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Scheduler remains responsive to StatsRequest while dispatch workers are blocked in Locate.
-	waitCond(t, 3*time.Second, func() bool {
+	// Scheduler remains responsive to StatsRequest while dispatch workers are blocked in Locate,
+	// keeps the queue within its cap, and pages the remaining due jobs in as capacity frees.
+	waitCond(t, 5*time.Second, func() bool {
 		st := getStats(t, node, schedPID)
-		return st.DroppedDispatches > 0 && st.PendingDispatches+st.InFlightDispatches <= 10
-	}, "bounded queue enforced cap and recorded drops")
+		if st.PendingDispatches+st.InFlightDispatches > 10 || st.DroppedDispatches != 0 {
+			t.Fatalf("dispatch queue cap violated or items dropped: %+v", st)
+		}
+		return st.RemoteDispatchErrors == 40 && st.PendingDispatches == 0 && st.InFlightDispatches == 0
+	}, "all 40 due jobs dispatched through the bounded queue")
 
-	// Wait for DispatchTimeout context cancellation to unblock stalled Locate calls cleanly.
-	waitCond(t, 3*time.Second, func() bool {
-		st := getStats(t, node, schedPID)
-		return st.PendingDispatches == 0 && st.InFlightDispatches == 0 && locateCtxCanceled.Load() > 0
-	}, "stalled locate calls canceled by DispatchTimeout and queue drained cleanly")
+	if locateCtxCanceled.Load() == 0 || locateCalls.Load() == 0 {
+		t.Fatalf("stalled locate calls must be canceled by DispatchTimeout: calls=%d canceled=%d", locateCalls.Load(), locateCtxCanceled.Load())
+	}
 	close(unblock)
 }
 

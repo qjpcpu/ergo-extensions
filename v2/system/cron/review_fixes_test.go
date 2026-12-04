@@ -899,6 +899,7 @@ type hookStore struct {
 	onAdvance  func(ctx context.Context, owner string, shards []uint32, slot int64) error
 	onPoll     func(ctx context.Context, req PollChangesRequest) (PollChangesResult, error)
 	onScanOnce func(ctx context.Context, req ScanDueOnceRequest) (ScanDueOnceResult, error)
+	onCompact  func(ctx context.Context, shard uint32, appliedCursor string) error
 }
 
 func (h *hookStore) TouchSession(ctx context.Context, owner string, ttl time.Duration, create bool) (TouchSessionResult, error) {
@@ -934,4 +935,166 @@ func (h *hookStore) ScanDueOnce(ctx context.Context, req ScanDueOnceRequest) (Sc
 		return h.onScanOnce(ctx, req)
 	}
 	return h.MemoryStore.ScanDueOnce(ctx, req)
+}
+
+func (h *hookStore) CompactChanges(ctx context.Context, shard uint32, appliedCursor string) error {
+	if h.onCompact != nil {
+		return h.onCompact(ctx, shard, appliedCursor)
+	}
+	return h.MemoryStore.CompactChanges(ctx, shard, appliedCursor)
+}
+
+// Continuous compaction must not keep current-minute one-shot scans or active polling from sync workers.
+func TestCompactionYieldsSyncWorkersToOnceScansAndPolling(t *testing.T) {
+	clk := newTestClock(time.Date(2026, 12, 3, 10, 0, 30, 0, time.UTC))
+	slot0 := SlotOf(clk.Now())
+	base := NewMemoryStore().WithClock(clk.Now)
+	const shards = 40
+	for i := 0; i < shards; i++ {
+		base.UpsertRecurring(RecurringJob{ID: fmt.Sprintf("r-%02d", i), Shard: uint32(i), Schedule: "0 0 1 1 *", Target: "sink"})
+	}
+	base.PutOnce(OnceJob{ID: "once-next", Shard: 0, Slot: slot0 + 1, Target: "sink"})
+	store := &hookStore{
+		MemoryStore: base,
+		onCompact: func(ctx context.Context, shard uint32, appliedCursor string) error {
+			time.Sleep(100 * time.Millisecond)
+			return base.CompactChanges(ctx, shard, appliedCursor)
+		},
+	}
+
+	node := startTestNode(t, "compact-yield@localhost")
+	var mu sync.Mutex
+	var msgs []MessageTrigger
+	if _, err := node.SpawnRegister("sink", func() gen.ProcessBehavior {
+		return &captureReceiver{mu: &mu, msgs: &msgs}
+	}, gen.ProcessOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	schedPID, err := node.Spawn(Factory(store, nil, SchedulerOptions{
+		ShardCount:           shards,
+		SessionTTL:           10 * time.Minute,
+		SessionRenewInterval: 200 * time.Millisecond,
+		LeaseSafetyMargin:    5 * time.Second,
+		ReconcileInterval:    40 * time.Millisecond,
+		SyncInterval:         50 * time.Millisecond,
+		SlotFlushInterval:    50 * time.Millisecond,
+		InitDelay:            10 * time.Millisecond,
+		OnceRetention:        -1,
+		CleanupInterval:      50 * time.Millisecond, // shorter than a compaction round: compaction never goes idle
+		Clock:                clk.Now,
+	}), gen.ProcessOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitCond(t, 5*time.Second, func() bool {
+		return getStats(t, node, schedPID).ActiveShards == shards && base.Metrics.CompactChangesCalls.Load() >= 2
+	}, "all shards active while compaction runs")
+
+	base.UpsertRecurring(RecurringJob{ID: "added", Shard: 1, Schedule: "0 0 1 1 *", Target: "sink"})
+	waitCond(t, 2*time.Second, func() bool {
+		return getStats(t, node, schedPID).LoadedRecurringJobs == shards+1
+	}, "active poll applied a new job during compaction")
+
+	clk.Set(SlotTime(slot0 + 1))
+	_ = node.Send(schedPID, msgMinuteTick{})
+	waitCond(t, time.Second, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(msgs) == 1 && msgs[0].JobID == "once-next"
+	}, "current-minute one-shot job fired during compaction")
+}
+
+// An upsert whose latest version is invalid unloads the previously loaded job.
+func TestInvalidRecurringUpsertUnloadsActiveJob(t *testing.T) {
+	clk := newTestClock(time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC))
+	slot0 := SlotOf(clk.Now())
+	base := NewMemoryStore().WithClock(clk.Now)
+	base.UpsertRecurring(RecurringJob{ID: "job", Shard: 0, Schedule: "* * * * *", Target: "sink"})
+
+	node := startTestNode(t, "invalid-upsert@localhost")
+	var mu sync.Mutex
+	var msgs []MessageTrigger
+	if _, err := node.SpawnRegister("sink", func() gen.ProcessBehavior {
+		return &captureReceiver{mu: &mu, msgs: &msgs}
+	}, gen.ProcessOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	schedPID, err := node.Spawn(Factory(base, nil, SchedulerOptions{
+		ShardCount:           1,
+		SessionTTL:           10 * time.Minute,
+		SessionRenewInterval: 200 * time.Millisecond,
+		LeaseSafetyMargin:    5 * time.Second,
+		ReconcileInterval:    40 * time.Millisecond,
+		SyncInterval:         30 * time.Millisecond,
+		SlotFlushInterval:    50 * time.Millisecond,
+		InitDelay:            10 * time.Millisecond,
+		CleanupInterval:      -1,
+		Clock:                clk.Now,
+	}), gen.ProcessOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitCond(t, 3*time.Second, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(msgs) == 1
+	}, "initial firing")
+
+	clk.Advance(10 * time.Second)
+	base.UpsertRecurring(RecurringJob{ID: "job", Shard: 0, Schedule: "bad spec", Target: "sink"})
+	waitCond(t, 3*time.Second, func() bool {
+		st := getStats(t, node, schedPID)
+		return st.LoadedRecurringJobs == 0 && st.InvalidRecurringJobs == 1
+	}, "invalid upsert unloaded the job and was counted")
+
+	clk.Set(SlotTime(slot0 + 1))
+	_ = node.Send(schedPID, msgMinuteTick{})
+	time.Sleep(100 * time.Millisecond)
+	mu.Lock()
+	defer mu.Unlock()
+	if len(msgs) != 1 {
+		t.Fatalf("job fired after its latest version became invalid: total=%d", len(msgs))
+	}
+}
+
+// A minute burst larger than the dispatch queue waits in the heap instead of being dropped.
+func TestRecurringBurstLargerThanDispatchQueueIsNotDropped(t *testing.T) {
+	clk := newTestClock(time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC))
+	base := NewMemoryStore().WithClock(clk.Now)
+	for i := 0; i < 3000; i++ {
+		base.UpsertRecurring(RecurringJob{ID: fmt.Sprintf("j-%04d", i), Shard: 0, Schedule: "* * * * *", TargetKind: TargetActorRoute, Target: gen.Atom(fmt.Sprintf("t-%d", i))})
+	}
+	var fired atomic.Int64
+	trig := TriggerFunc(func(ctx context.Context, p gen.Process, l RouteLocator, items []DispatchItem) (int, int, error) {
+		time.Sleep(2 * time.Millisecond)
+		fired.Add(int64(len(items)))
+		return len(items), 0, nil
+	})
+	node := startTestNode(t, "burst-backpressure@localhost")
+	schedPID, err := node.Spawn(Factory(base, nil, SchedulerOptions{
+		ShardCount:           1,
+		MaxPendingDispatches: 1000,
+		Trigger:              trig,
+		SessionTTL:           10 * time.Minute,
+		SessionRenewInterval: 200 * time.Millisecond,
+		LeaseSafetyMargin:    5 * time.Second,
+		ReconcileInterval:    40 * time.Millisecond,
+		SyncInterval:         5 * time.Second,
+		SlotFlushInterval:    50 * time.Millisecond,
+		InitDelay:            10 * time.Millisecond,
+		CleanupInterval:      -1,
+		Clock:                clk.Now,
+	}), gen.ProcessOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitCond(t, 5*time.Second, func() bool { return fired.Load() == 3000 }, "all 3000 due jobs dispatched")
+	st := getStats(t, node, schedPID)
+	if st.DroppedDispatches != 0 {
+		t.Fatalf("burst dropped %d items", st.DroppedDispatches)
+	}
+	waitCond(t, 3*time.Second, func() bool {
+		_, persisted := base.ShardStateSnapshot(0)
+		return persisted == SlotOf(clk.Now())
+	}, "slot completes after the paced drain")
 }

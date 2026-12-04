@@ -48,6 +48,9 @@ type onceTask struct {
 	shards  []uint32
 	loadIDs map[uint32]uint64
 	cursor  *JobCursor
+	queued  bool // waiting in onceWaiting for an idle sync worker
+	// reserved is the dispatch capacity held for this task's in-flight page request.
+	reserved int
 }
 
 type syncAssignment struct {
@@ -90,13 +93,16 @@ type Process struct {
 	nextLoadID uint64
 
 	// Active minute scheduling & one-shot streaming
-	activeSlot  int64
-	onceRoundID uint64
-	onceCtx     context.Context
-	onceCancel  context.CancelFunc
-	onceTasks   map[uint64]*onceTask
-	nextOnceID  uint64
-	drainQueued bool
+	activeSlot   int64
+	onceRoundID  uint64
+	onceCtx      context.Context
+	onceCancel   context.CancelFunc
+	onceTasks    map[uint64]*onceTask
+	onceWaiting  []uint64 // once task IDs waiting for an idle sync worker, served before other sync work
+	onceReserved int      // dispatch capacity reserved by in-flight once page requests
+	nextOnceID   uint64
+	drainQueued  bool
+	drainBlocked bool // recurring drain paused until dispatch capacity frees
 
 	// Loading / scanning / syncing state
 	activeScans          map[uint64]*scanTask
@@ -104,6 +110,7 @@ type Process struct {
 	nextSyncReqID        uint64
 	catchUpInFlight      map[uint32]struct{}
 	pollInFlight         bool
+	pollPending          bool // a sync tick requested a new active poll pass
 	pollQueue            []uint32
 	pollFollowUp         map[uint32]struct{}
 	pollPreferFollowUp   bool
@@ -251,6 +258,7 @@ func (p *Process) HandleMessage(from gen.PID, message any) error {
 	case msgSyncTick:
 		p.cancelSync = nil
 		p.scheduleSyncTick()
+		p.pollPending = true
 		p.pumpActivePoll()
 	case msgMinuteTick:
 		p.cancelTick = nil
@@ -474,6 +482,7 @@ func (p *Process) handleSessionLost(reason string) {
 
 func (p *Process) dropAllShards() {
 	p.cancelOnceRound()
+	p.drainBlocked = false
 	if p.dispatchQueue != nil {
 		p.dispatchQueue.Clear()
 	}
@@ -497,6 +506,7 @@ func (p *Process) dropAllShards() {
 	clear(p.pollFollowUp)
 	clear(p.compactChangeBusy)
 	p.pollInFlight = false
+	p.pollPending = false
 	p.pollQueue = nil
 	p.compactOncePending = false
 	p.compactOnceBusy = false
@@ -910,6 +920,7 @@ func (p *Process) handleScanPageResp(msg msgScanPageResp) {
 		p.failScanTask(msg.taskID, msg.worker)
 		return
 	}
+	p.recordInvalidRecurring(msg.invalidCount, msg.invalidErr)
 
 	if msg.anchors != nil {
 		task.anchors = msg.anchors
@@ -1083,7 +1094,8 @@ func (p *Process) pumpActivePoll() {
 		batchLimit = 200
 	}
 
-	if len(p.pollQueue) == 0 {
+	if len(p.pollQueue) == 0 && p.pollPending {
+		p.pollPending = false
 		for id, sh := range p.shards {
 			if sh.state == shardActive {
 				p.pollQueue = append(p.pollQueue, id)
@@ -1204,6 +1216,7 @@ func (p *Process) handleSyncPollResp(msg msgSyncPollResp) {
 	if assigned, ok := p.syncWorkers[msg.worker]; ok && assigned != nil && assigned.reqID == msg.reqID {
 		p.syncWorkers[msg.worker] = nil
 	}
+	defer p.pumpSyncWorkers()
 	if msg.owner != p.owner {
 		return
 	}
@@ -1227,6 +1240,7 @@ func (p *Process) handleSyncPollResp(msg msgSyncPollResp) {
 		}
 		return
 	}
+	p.recordInvalidRecurring(msg.invalidCount, msg.invalidErr)
 
 	byShard := make(map[uint32]ShardChanges, len(msg.result.Shards))
 	for _, sc := range msg.result.Shards {
@@ -1285,7 +1299,6 @@ func (p *Process) handleSyncPollResp(msg msgSyncPollResp) {
 			sort.Slice(newlyActivatedForOnce, func(i, j int) bool { return newlyActivatedForOnce[i] < newlyActivatedForOnce[j] })
 			p.startOnceScanForShards(p.activeSlot, newlyActivatedForOnce)
 		}
-		p.pumpCatchUp()
 		p.pumpScans()
 		return
 	}
@@ -1314,9 +1327,6 @@ func (p *Process) handleSyncPollResp(msg msgSyncPollResp) {
 			p.pollFollowUp[sc.Shard] = struct{}{}
 		}
 	}
-	if len(p.pollFollowUp) > 0 || len(p.pollQueue) > 0 {
-		p.pumpActivePoll()
-	}
 	p.pumpScans()
 }
 
@@ -1330,6 +1340,8 @@ func (p *Process) cancelOnceRound() {
 	p.onceCtx = nil
 	p.onceRoundID++
 	clear(p.onceTasks)
+	p.onceWaiting = nil
+	p.onceReserved = 0
 }
 
 func (p *Process) resetOnceRound() {
@@ -1418,10 +1430,17 @@ func (p *Process) dispatchOnceTask(task *onceTask) {
 		return
 	}
 	worker, ok := p.idleSyncWorker()
-	if !ok {
-		_, _ = p.SendAfter(p.PID(), msgRetryOnce{roundID: task.roundID, taskID: task.id}, 50*time.Millisecond)
+	limit := min(p.options.ScanPageSize, p.dispatchFree())
+	if !ok || limit <= 0 {
+		if !task.queued {
+			task.queued = true
+			p.onceWaiting = append(p.onceWaiting, task.id)
+		}
 		return
 	}
+	// Size the page to the dispatch capacity it may fill, so due jobs wait in storage instead of being dropped.
+	task.reserved = limit
+	p.onceReserved += limit
 	p.nextSyncReqID++
 	reqID := p.nextSyncReqID
 	p.syncWorkers[worker] = &syncAssignment{reqID: reqID, kind: syncKindOnce, scanOnceID: task.id, shards: task.shards}
@@ -1434,12 +1453,36 @@ func (p *Process) dispatchOnceTask(task *onceTask) {
 		parentCtx: p.onceCtx,
 		shards:    append([]uint32(nil), task.shards...),
 		cursor:    task.cursor,
-		limit:     p.options.ScanPageSize,
+		limit:     limit,
 		timeout:   p.options.OperationTimeout,
 	}); err != nil {
 		p.syncWorkers[worker] = nil
+		p.releaseOnceReservation(task)
 		_, _ = p.SendAfter(p.PID(), msgRetryOnce{roundID: task.roundID, taskID: task.id}, time.Second)
 	}
+}
+
+func (p *Process) releaseOnceReservation(task *onceTask) {
+	p.onceReserved -= task.reserved
+	task.reserved = 0
+}
+
+// dispatchFree reports queue capacity not yet used by queued, in-flight, or reserved one-shot items.
+func (p *Process) dispatchFree() int {
+	used := p.inFlightItems + p.onceReserved
+	if p.dispatchQueue != nil {
+		used += p.dispatchQueue.Len()
+	}
+	return p.options.MaxPendingDispatches - used
+}
+
+// onDispatchCapacity resumes producers that paused because the dispatch queue was full.
+func (p *Process) onDispatchCapacity() {
+	if p.drainBlocked {
+		p.drainBlocked = false
+		p.scheduleDrain()
+	}
+	p.pumpWaitingOnce()
 }
 
 func (p *Process) retryOnceTask(msg msgRetryOnce) {
@@ -1454,12 +1497,38 @@ func (p *Process) retryOnceTask(msg msgRetryOnce) {
 	p.dispatchOnceTask(task)
 }
 
+// pumpSyncWorkers hands idle sync workers out by priority: one-shot scans for the current minute,
+// active change polling, catch-up, then compaction. Call it whenever a sync worker becomes idle.
+func (p *Process) pumpSyncWorkers() {
+	p.pumpWaitingOnce()
+	p.pumpActivePoll()
+	p.pumpCatchUp()
+	p.pumpCompaction()
+}
+
+func (p *Process) pumpWaitingOnce() {
+	for len(p.onceWaiting) > 0 {
+		if _, ok := p.idleSyncWorker(); !ok || p.dispatchFree() <= 0 {
+			return
+		}
+		id := p.onceWaiting[0]
+		p.onceWaiting = p.onceWaiting[1:]
+		task, ok := p.onceTasks[id]
+		if !ok {
+			continue
+		}
+		task.queued = false
+		p.dispatchOnceTask(task)
+	}
+}
+
 func (p *Process) handleScanOnceResp(msg msgScanOnceResp) {
 	if assigned, ok := p.syncWorkers[msg.worker]; ok && assigned != nil && assigned.reqID == msg.reqID {
 		p.syncWorkers[msg.worker] = nil
 	}
 	defer func() {
-		p.pumpCatchUp()
+		p.onDispatchCapacity()
+		p.pumpSyncWorkers()
 	}()
 
 	if msg.owner != p.owner || msg.roundID != p.onceRoundID || msg.slot != p.activeSlot {
@@ -1469,6 +1538,7 @@ func (p *Process) handleScanOnceResp(msg msgScanOnceResp) {
 	if !ok {
 		return
 	}
+	p.releaseOnceReservation(task)
 	now := p.now()
 	if !p.isSessionValidLocally(now) {
 		p.handleSessionLost("session expired before applying ScanDueOnce response")
@@ -1561,6 +1631,11 @@ func (p *Process) drainDue() {
 	if budget <= 0 {
 		budget = 2000
 	}
+	// Pop no more than the dispatch queue can take; the rest stays due in the heap.
+	capped := false
+	if free := p.dispatchFree(); free < budget {
+		budget, capped = max(free, 0), true
+	}
 	batch := make([]DispatchItem, 0, min(budget, 256))
 	moreDue := false
 
@@ -1594,7 +1669,11 @@ func (p *Process) drainDue() {
 		p.emitItems(batch)
 	}
 	if moreDue {
-		p.scheduleDrain()
+		if capped {
+			p.drainBlocked = true
+		} else {
+			p.scheduleDrain()
+		}
 	}
 }
 
@@ -1706,6 +1785,7 @@ func (p *Process) handleDispatchResp(msg msgDispatchBatchResp) {
 		}
 	}
 	p.pumpDispatch()
+	p.onDispatchCapacity()
 }
 
 // --- Slot Flushing & Optional Compaction ---
@@ -1876,8 +1956,7 @@ func (p *Process) handleCompactResp(msg msgCompactResp) {
 	if msg.err != nil {
 		p.safeLogWarning("cron compaction failed: %v", msg.err)
 	}
-	p.pumpCatchUp()
-	p.pumpCompaction()
+	p.pumpSyncWorkers()
 }
 
 // --- Worker Crash Recovery ---
@@ -1924,6 +2003,7 @@ func (p *Process) handleWorkerDown(msg gen.MessageDownPID) {
 				p.pollInFlight = false
 			case syncKindOnce:
 				if task, ok := p.onceTasks[assigned.scanOnceID]; ok && task.roundID == p.onceRoundID {
+					p.releaseOnceReservation(task)
 					_, _ = p.SendAfter(p.PID(), msgRetryOnce{roundID: task.roundID, taskID: task.id}, time.Second)
 				}
 			case syncKindCompactOnce:
@@ -1936,8 +2016,7 @@ func (p *Process) handleWorkerDown(msg gen.MessageDownPID) {
 		}
 		if msg.Reason != gen.TerminateReasonShutdown && msg.Reason != gen.TerminateReasonNormal {
 			p.spawnSyncWorker()
-			p.pumpCatchUp()
-			p.pumpCompaction()
+			p.pumpSyncWorkers()
 		}
 		return
 	}
@@ -1960,6 +2039,7 @@ func (p *Process) handleWorkerDown(msg gen.MessageDownPID) {
 		if msg.Reason != gen.TerminateReasonShutdown && msg.Reason != gen.TerminateReasonNormal {
 			p.spawnDispatchWorker()
 		}
+		p.onDispatchCapacity()
 		return
 	}
 }
@@ -2092,7 +2172,16 @@ func (p *Process) inspect() map[string]string {
 		"session_renew_failures": marshal(st.SessionRenewFailures),
 		"session_losses":         marshal(st.SessionLosses),
 		"resync_count":           marshal(st.ResyncCount),
+		"invalid_recurring_jobs": marshal(st.InvalidRecurringJobs),
 	}
+}
+
+func (p *Process) recordInvalidRecurring(count int, sample error) {
+	if count <= 0 {
+		return
+	}
+	p.stats.InvalidRecurringJobs += uint64(count)
+	p.safeLogWarning("cron ignored %d invalid recurring jobs (sample err: %v)", count, sample)
 }
 
 func (p *Process) safeLogError(format string, args ...any) {

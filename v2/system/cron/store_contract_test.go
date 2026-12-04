@@ -238,17 +238,42 @@ func TestMemoryStoreKeysetPaginationWithShardZeroAndSeededRows(t *testing.T) {
 		t.Fatalf("ScanDueOnce returned %d jobs, want 10", len(gotOnce))
 	}
 
-	// CompactOnce(beforeSlot=100) deletes 3 old rows (batch limit=3), leaving 2 old + 10 slot-100 = 12.
-	if err := store.CompactOnce(ctx, 100); err != nil {
-		t.Fatal(err)
-	}
-	if store.OnceCount() != 12 {
-		t.Fatalf("OnceCount after first compact=%d want 12", store.OnceCount())
-	}
+	// CompactOnce(beforeSlot=100) reclaims every older row in one call, leaving the 10 slot-100 rows.
 	if err := store.CompactOnce(ctx, 100); err != nil {
 		t.Fatal(err)
 	}
 	if store.OnceCount() != 10 {
-		t.Fatalf("OnceCount after second compact=%d want 10", store.OnceCount())
+		t.Fatalf("OnceCount after compact=%d want 10", store.OnceCount())
+	}
+}
+
+func TestMemoryStorePollLimitIsTotalAcrossShards(t *testing.T) {
+	ctx := context.Background()
+	store := NewMemoryStore()
+	for i := 0; i < 3; i++ {
+		for _, shard := range []uint32{1, 2} {
+			store.UpsertRecurring(RecurringJob{ID: fmt.Sprintf("j-%d", i), Shard: shard, Schedule: "* * * * *", Target: "w"})
+		}
+	}
+	res, err := store.PollRecurringChanges(ctx, PollChangesRequest{
+		Shards: []ShardSyncCursor{{Shard: 1, Cursor: "0"}, {Shard: 2, Cursor: "0"}},
+		Limit:  4,
+	})
+	if err != nil || len(res.Shards) != 2 {
+		t.Fatalf("poll: %+v err=%v", res, err)
+	}
+	s1, s2 := res.Shards[0], res.Shards[1]
+	if len(s1.Changes) != 3 || s1.HasMore || s1.NextCursor != "3" {
+		t.Fatalf("shard 1 should be fully read: %+v", s1)
+	}
+	if len(s2.Changes) != 1 || !s2.HasMore || s2.NextCursor != "1" {
+		t.Fatalf("shard 2 should get the remaining budget: %+v", s2)
+	}
+	res, _ = store.PollRecurringChanges(ctx, PollChangesRequest{
+		Shards: []ShardSyncCursor{{Shard: 1, Cursor: "0"}, {Shard: 2, Cursor: "0"}},
+		Limit:  3,
+	})
+	if s2 := res.Shards[1]; len(s2.Changes) != 0 || !s2.HasMore || s2.NextCursor != "0" {
+		t.Fatalf("shard without budget must report HasMore with its cursor: %+v", s2)
 	}
 }

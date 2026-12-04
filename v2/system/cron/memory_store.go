@@ -43,7 +43,7 @@ type MemoryStoreMetrics struct {
 }
 
 // MemoryStore is a concurrent-safe in-memory implementation of Store and CompactableStore.
-// It mirrors the exact concurrency, cursor, and session semantics of the reference SQL contract.
+// It mirrors the cursor and session semantics of the MySQL reference store in docs/cron-mysql-store.md.
 type MemoryStore struct {
 	mu               sync.RWMutex
 	clock            func() time.Time
@@ -81,7 +81,7 @@ func (s *MemoryStore) WithClock(fn func() time.Time) *MemoryStore {
 	return s
 }
 
-// WithCompactBatchSize configures the per-call compaction limit used by CompactOnce/CompactChanges.
+// WithCompactBatchSize configures the per-call limit used by CompactChanges.
 func (s *MemoryStore) WithCompactBatchSize(limit int) *MemoryStore {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -508,6 +508,7 @@ func (s *MemoryStore) PollRecurringChanges(ctx context.Context, req PollChangesR
 	}
 
 	var out []ShardChanges
+	budget := limit // total changes returned across all shards
 	for _, sc := range req.Shards {
 		curSeq, err := parseSeqCursor(sc.Cursor)
 		if err != nil {
@@ -528,6 +529,10 @@ func (s *MemoryStore) PollRecurringChanges(ctx context.Context, req PollChangesR
 		if curSeq == st.lastSeq {
 			continue
 		}
+		if budget == 0 {
+			out = append(out, ShardChanges{Shard: sc.Shard, NextCursor: sc.Cursor, HasMore: true})
+			continue
+		}
 
 		entries := make([]seqEntry, 0)
 		for jobID, seq := range st.changes {
@@ -538,10 +543,11 @@ func (s *MemoryStore) PollRecurringChanges(ctx context.Context, req PollChangesR
 		sort.Slice(entries, func(i, j int) bool { return entries[i].seq < entries[j].seq })
 
 		hasMore := false
-		if len(entries) > limit {
-			entries = entries[:limit]
+		if len(entries) > budget {
+			entries = entries[:budget]
 			hasMore = true
 		}
+		budget -= len(entries)
 
 		changes := make([]JobChange, 0, len(entries))
 		shardJobs := s.recurring[sc.Shard]
@@ -631,7 +637,7 @@ func (s *MemoryStore) ScanDueOnce(ctx context.Context, req ScanDueOnceRequest) (
 	return ScanDueOnceResult{Jobs: jobs, NextCursor: nil}, nil
 }
 
-// CompactOnce implements CompactableStore.
+// CompactOnce implements CompactableStore by deleting every one-shot job older than beforeSlot.
 func (s *MemoryStore) CompactOnce(ctx context.Context, beforeSlot int64) error {
 	s.Metrics.CompactOnceCalls.Add(1)
 	if err := ctx.Err(); err != nil {
@@ -641,36 +647,8 @@ func (s *MemoryStore) CompactOnce(ctx context.Context, beforeSlot int64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	slots := make([]int64, 0)
 	for slot := range s.once {
 		if slot < beforeSlot {
-			slots = append(slots, slot)
-		}
-	}
-	sort.Slice(slots, func(i, j int) bool { return slots[i] < slots[j] })
-
-	remaining := s.compactBatchSize
-	for _, slot := range slots {
-		if remaining <= 0 {
-			break
-		}
-		slotMap := s.once[slot]
-		for shard, shardMap := range slotMap {
-			for id := range shardMap {
-				delete(shardMap, id)
-				remaining--
-				if remaining <= 0 {
-					break
-				}
-			}
-			if len(shardMap) == 0 {
-				delete(slotMap, shard)
-			}
-			if remaining <= 0 {
-				break
-			}
-		}
-		if len(slotMap) == 0 {
 			delete(s.once, slot)
 		}
 	}

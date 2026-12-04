@@ -234,6 +234,7 @@ type msgScanPageResp struct {
 	anchors      map[uint32]string
 	jobs         []compiledRecurring
 	invalidCount int
+	invalidErr   error
 	nextCursor   *JobCursor
 	err          error
 }
@@ -298,6 +299,7 @@ func (w *scanWorker) HandleMessage(_ gen.PID, message any) error {
 		cj, err := compileRecurring(job)
 		if err != nil {
 			resp.invalidCount++
+			resp.invalidErr = err
 			continue
 		}
 		compiled = append(compiled, cj)
@@ -331,15 +333,17 @@ type msgSyncPollReq struct {
 }
 
 type msgSyncPollResp struct {
-	worker    gen.PID
-	reqID     uint64
-	kind      syncKind
-	owner     string
-	requested []uint32
-	loadIDs   map[uint32]uint64
-	result    PollChangesResult
-	compiled  map[uint32][]compiledJobChange
-	err       error
+	worker       gen.PID
+	reqID        uint64
+	kind         syncKind
+	owner        string
+	requested    []uint32
+	loadIDs      map[uint32]uint64
+	result       PollChangesResult
+	compiled     map[uint32][]compiledJobChange
+	invalidCount int
+	invalidErr   error
+	err          error
 }
 
 type compiledJobChange struct {
@@ -463,6 +467,13 @@ func (w *syncWorker) handlePoll(req msgSyncPollReq) {
 				case JobChangeUpsert:
 					cj, cerr := compileRecurring(ch.Job)
 					if cerr != nil {
+						// An invalid latest version replaces the previously loaded one, so it unloads the job.
+						resp.invalidCount++
+						resp.invalidErr = cerr
+						compiled = append(compiled, compiledJobChange{
+							typ:   JobChangeDelete,
+							jobID: ch.Job.ID,
+						})
 						continue
 					}
 					compiled = append(compiled, compiledJobChange{
