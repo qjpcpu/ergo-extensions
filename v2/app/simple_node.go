@@ -11,16 +11,20 @@ import (
 	"ergo.services/ergo"
 	"ergo.services/ergo/gen"
 	"github.com/qjpcpu/ergo-extensions/v2/system"
+	cronpkg "github.com/qjpcpu/ergo-extensions/v2/system/cron"
 )
+
+const defaultGracefulStopTimeout = 10 * time.Second
 
 type nodeImpl struct {
 	gen.Node
-	route    gen.Atom
-	book     system.IAddressBook
-	router   *system.ActorRouter
-	routes   ActorRoutes
-	stopped  chan struct{}
-	stopOnce sync.Once
+	route               gen.Atom
+	book                system.IAddressBook
+	router              *system.ActorRouter
+	routes              ActorRoutes
+	gracefulStopTimeout time.Duration
+	stopped             chan struct{}
+	stopOnce            sync.Once
 }
 
 func StartSimpleNode(opts SimpleNodeOptions) (Node, error) {
@@ -86,14 +90,30 @@ func StartSimpleNode(opts SimpleNodeOptions) (Node, error) {
 		return nil, err
 	}
 	impl := &nodeImpl{Node: node, route: routeProcessName, book: book, router: router, routes: routes, stopped: make(chan struct{})}
+	impl.gracefulStopTimeout = opts.GracefulStopTimeout
+	if impl.gracefulStopTimeout <= 0 {
+		impl.gracefulStopTimeout = defaultGracefulStopTimeout
+	}
 	started = true
 	return impl, nil
 }
 
+// Stop drains the local cron scheduler, bounded by GracefulStopTimeout, before shutting the node down.
 func (n *nodeImpl) Stop() {
+	n.drain()
 	n.signalStop()
 	n.router.Close()
 	n.Node.Stop()
+}
+
+// drain lets the cron scheduler finish the current minute and hand off queued triggers while the
+// node, router, and targets are still fully running.
+func (n *nodeImpl) drain() {
+	ctx, cancel := context.WithTimeout(context.Background(), n.gracefulStopTimeout)
+	defer cancel()
+	if err := cronpkg.Drain(ctx, n.Node); errors.Is(err, context.DeadlineExceeded) {
+		n.Node.Log().Warning("cron drain did not finish within %s; undelivered triggers are left to the next shard owner", n.gracefulStopTimeout)
+	}
 }
 
 func (n *nodeImpl) StopForce() {

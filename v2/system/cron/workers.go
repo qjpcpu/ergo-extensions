@@ -124,6 +124,11 @@ type msgLeaseReleaseResp struct {
 	err    error
 }
 
+type msgLeaseCloseReq struct {
+	owner   string
+	timeout time.Duration
+}
+
 type leaseWorker struct {
 	act.Actor
 	parent gen.PID
@@ -143,8 +148,20 @@ func (w *leaseWorker) HandleMessage(_ gen.PID, message any) error {
 		w.handleAdvance(req)
 	case msgLeaseReleaseReq:
 		w.handleRelease(req)
+	case msgLeaseCloseReq:
+		w.handleClose(req)
 	}
 	return nil
+}
+
+// handleClose closes an abandoned session without a reply; the parent's session context is already canceled.
+func (w *leaseWorker) handleClose(req msgLeaseCloseReq) {
+	defer func() { _ = recover() }()
+	ctx, cancel := context.WithTimeout(context.Background(), req.timeout)
+	defer cancel()
+	if err := w.store.CloseSession(ctx, req.owner); err != nil {
+		w.Log().Warning("cron close abandoned session %s failed: %v", req.owner, err)
+	}
 }
 
 func (w *leaseWorker) handleTouch(req msgLeaseTouchReq) {

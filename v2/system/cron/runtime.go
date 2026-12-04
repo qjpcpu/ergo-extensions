@@ -303,10 +303,6 @@ func (r *shardRuntime) tryCompleteSlot(slot int64) bool {
 	return true
 }
 
-func (r *shardRuntime) hasUnflushedSlot() bool {
-	return r.lastSlot >= 0 && r.lastSlot > r.flushedSlot
-}
-
 func (r *shardRuntime) heapPush(idx uint32) {
 	pos := len(r.heap)
 	r.heap = append(r.heap, idx)

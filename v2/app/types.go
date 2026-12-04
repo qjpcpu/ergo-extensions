@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"time"
 
 	"ergo.services/ergo/gen"
 	"github.com/qjpcpu/ergo-extensions/v2/system"
@@ -82,6 +83,7 @@ type SimpleNodeOptions struct {
 	DefaultLogOptions    gen.DefaultLoggerOptions                      // Default logger configuration.
 	CronStore            CronStore                                     // Distributed cron storage backend (sessions, shard ownership, recurring & one-shot jobs).
 	CronSchedulerOptions CronSchedulerOptions                          // Cron scheduler options.
+	GracefulStopTimeout  time.Duration                                 // Upper bound for draining before Stop shuts the node down. Defaults to 10s.
 	MembershipOptions    system.MembershipOptions                      // Membership refresh, debounce, and retry timing.
 	DaemonOptions        system.DaemonOptions                          // Daemon recovery and retry timing options.
 }

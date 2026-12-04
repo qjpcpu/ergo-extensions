@@ -30,6 +30,36 @@ type msgRetryOnce struct {
 	taskID  uint64
 }
 
+// drainRequest is a local-only bridge message; done is closed when the drain completes.
+type drainRequest struct {
+	done chan struct{}
+}
+
+type inFlightBatch struct {
+	owner string
+	items []DispatchItem
+}
+
+// Drain asks the local scheduler to stop acquiring shards, finish producing the current minute's
+// triggers, and hand every routed trigger to its target, then waits until that is done or ctx ends.
+// The scheduler stays drained afterwards; call it right before stopping the node. Triggers still
+// undelivered when the node stops are left for the next shard owner to fire again.
+func Drain(ctx context.Context, node gen.Node) error {
+	done := make(chan struct{})
+	if err := node.Send(ProcessName, drainRequest{done: done}); err != nil {
+		if errors.Is(err, gen.ErrProcessUnknown) {
+			return nil
+		}
+		return err
+	}
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 type scanTask struct {
 	id         uint64
 	shards     []uint32
@@ -126,9 +156,17 @@ type Process struct {
 	syncWorkers     map[gen.PID]*syncAssignment
 	dispatchWorkers map[gen.PID]struct{}
 	idleDispatch    []gen.PID
-	busyDispatch    map[gen.PID]int // pid -> in-flight item count
+	busyDispatch    map[gen.PID]inFlightBatch
 	dispatchQueue   *boundedDispatchQueue
 	inFlightItems   int
+	// undelivered counts routed items queued or in flight per shard and minute slot. Persisted
+	// watermarks stay below these slots so a stopping node never records undelivered work as done.
+	undelivered map[uint32]map[int64]int
+
+	// Graceful drain
+	draining     bool // no new shards are acquired or loaded
+	drainStopped bool // no new triggers are produced
+	drainWaiters []chan struct{}
 
 	// Timers
 	cancelTouch     gen.CancelFunc
@@ -183,7 +221,8 @@ func Factory(store Store, locator RouteLocator, options SchedulerOptions) gen.Pr
 			scanWorkers:       make(map[gen.PID]uint64),
 			syncWorkers:       make(map[gen.PID]*syncAssignment),
 			dispatchWorkers:   make(map[gen.PID]struct{}),
-			busyDispatch:      make(map[gen.PID]int),
+			busyDispatch:      make(map[gen.PID]inFlightBatch),
+			undelivered:       make(map[uint32]map[int64]int),
 		}
 	}
 }
@@ -232,7 +271,13 @@ func (p *Process) HandleInspect(from gen.PID, item ...string) map[string]string 
 func (p *Process) HandleMessage(from gen.PID, message any) error {
 	switch msg := message.(type) {
 	case msgInit:
-		p.bootstrap()
+		if !p.draining {
+			p.bootstrap()
+		}
+	case drainRequest:
+		p.drainWaiters = append(p.drainWaiters, msg.done)
+		p.draining = true
+		p.checkDrained()
 	case msgTouchSession:
 		p.cancelTouch = nil
 		p.startTouchSession()
@@ -291,6 +336,10 @@ func (p *Process) HandleMessage(from gen.PID, message any) error {
 }
 
 func (p *Process) Terminate(reason error) {
+	for _, done := range p.drainWaiters {
+		close(done)
+	}
+	p.drainWaiters = nil
 	p.cancelAllTimers()
 	if p.onceCancel != nil {
 		p.onceCancel()
@@ -314,8 +363,8 @@ func (p *Process) Terminate(reason error) {
 	// grouped by slot before closing session.
 	shardFlushSlot := make(map[uint32]int64)
 	for id, sh := range p.shards {
-		if sh.hasUnflushedSlot() {
-			shardFlushSlot[id] = sh.lastSlot
+		if slot := p.persistableSlot(id, sh); slot >= 0 && slot > sh.flushedSlot {
+			shardFlushSlot[id] = slot
 		}
 	}
 	for id, slot := range p.pendingReleases {
@@ -475,9 +524,20 @@ func (p *Process) handleSessionLost(reason string) {
 		p.safeLogWarning("cron session lost (%s), dropping %d shards and reopening", reason, len(p.shards))
 	}
 	p.dropAllShards()
+	p.closeOldSession()
 	p.newSessionIdentity()
 	p.resetOnceRound()
 	p.scheduleTouch(p.options.ReconcileInterval)
+}
+
+// closeOldSession asks storage to drop the abandoned session after local shards are gone. A session
+// that expired only locally may still be live in storage and would otherwise keep this node's shards
+// unclaimable until its TTL ends. Best effort: on failure the shards free up when the session expires.
+func (p *Process) closeOldSession() {
+	if p.owner == "" || p.leaseWorkerPID == (gen.PID{}) {
+		return
+	}
+	_ = p.Send(p.leaseWorkerPID, msgLeaseCloseReq{owner: p.owner, timeout: p.options.OperationTimeout})
 }
 
 func (p *Process) dropAllShards() {
@@ -505,6 +565,7 @@ func (p *Process) dropAllShards() {
 	clear(p.catchUpInFlight)
 	clear(p.pollFollowUp)
 	clear(p.compactChangeBusy)
+	clear(p.undelivered)
 	p.pollInFlight = false
 	p.pollPending = false
 	p.pollQueue = nil
@@ -598,6 +659,9 @@ func (p *Process) handleTouchResp(msg msgLeaseTouchResp) {
 }
 
 func (p *Process) reconcileShards() {
+	if p.draining {
+		return
+	}
 	if !p.isSessionValidLocally(p.now()) {
 		if p.sessionActive {
 			p.handleSessionLost("local deadline expired before reconcile")
@@ -702,7 +766,7 @@ func (p *Process) enqueueAcquireBatches(missing []uint32) {
 }
 
 func (p *Process) pumpAcquire() {
-	if p.acquireInFlight || len(p.acquireQueue) == 0 || !p.isSessionValidLocally(p.now()) {
+	if p.draining || p.acquireInFlight || len(p.acquireQueue) == 0 || !p.isSessionValidLocally(p.now()) {
 		return
 	}
 	if p.leaseWorkerPID == (gen.PID{}) && !p.spawnLeaseWorker() {
@@ -845,7 +909,7 @@ func (p *Process) idleScanWorker() (gen.PID, bool) {
 }
 
 func (p *Process) pumpScans() {
-	if !p.isSessionValidLocally(p.now()) {
+	if p.draining || !p.isSessionValidLocally(p.now()) {
 		return
 	}
 	for {
@@ -1022,7 +1086,7 @@ func (p *Process) idleSyncWorker() (gen.PID, bool) {
 }
 
 func (p *Process) pumpCatchUp() {
-	if !p.isSessionValidLocally(p.now()) {
+	if p.draining || !p.isSessionValidLocally(p.now()) {
 		return
 	}
 	for {
@@ -1254,6 +1318,9 @@ func (p *Process) handleSyncPollResp(msg msgSyncPollResp) {
 	}
 
 	if msg.kind == syncKindCatchUp {
+		if p.draining {
+			return // a draining scheduler does not activate more shards
+		}
 		var newlyActivatedForOnce []uint32
 		needDrain := false
 		for _, id := range msg.requested {
@@ -1362,6 +1429,13 @@ func (p *Process) onMinuteTick(now time.Time) {
 	}
 
 	newSlot := SlotOf(now)
+	if newSlot > p.activeSlot && p.draining {
+		// A draining scheduler finishes at most the minute it was in and never starts the next one.
+		p.drainStopped = true
+		p.cancelOnceRound()
+		p.checkDrained()
+		return
+	}
 	if newSlot > p.activeSlot {
 		// Close expired previous minute under Skip policy.
 		p.resetOnceRound()
@@ -1399,7 +1473,7 @@ func (p *Process) onMinuteTick(now time.Time) {
 }
 
 func (p *Process) startOnceScanForShards(slot int64, shards []uint32) {
-	if len(shards) == 0 || !p.isSessionValidLocally(p.now()) {
+	if len(shards) == 0 || p.drainStopped || !p.isSessionValidLocally(p.now()) {
 		return
 	}
 	// Chunk shards to <= ShardOpBatchSize (default 200) so IN lists remain bounded.
@@ -1483,6 +1557,30 @@ func (p *Process) onDispatchCapacity() {
 		p.scheduleDrain()
 	}
 	p.pumpWaitingOnce()
+	p.checkDrained()
+}
+
+// checkDrained answers drain requests once the current minute's triggers have been produced and every
+// routed trigger has left the dispatch pipeline. After that the scheduler produces nothing new.
+func (p *Process) checkDrained() {
+	if !p.draining || len(p.drainWaiters) == 0 {
+		return
+	}
+	if !p.drainStopped && p.isSessionValidLocally(p.now()) {
+		for _, sh := range p.shards {
+			if sh.state == shardActive && sh.lastSlot < p.activeSlot {
+				return
+			}
+		}
+	}
+	if len(p.busyDispatch) > 0 || (p.dispatchQueue != nil && p.dispatchQueue.Len() > 0) {
+		return
+	}
+	p.drainStopped = true
+	for _, done := range p.drainWaiters {
+		close(done)
+	}
+	p.drainWaiters = nil
 }
 
 func (p *Process) retryOnceTask(msg msgRetryOnce) {
@@ -1615,6 +1713,9 @@ func (p *Process) scheduleDrain() {
 }
 
 func (p *Process) drainDue() {
+	if p.drainStopped {
+		return
+	}
 	now := p.now()
 	if !p.isSessionValidLocally(now) {
 		if p.sessionActive {
@@ -1675,6 +1776,7 @@ func (p *Process) drainDue() {
 			p.scheduleDrain()
 		}
 	}
+	p.checkDrained()
 }
 
 func (p *Process) emitItems(items []DispatchItem) {
@@ -1699,6 +1801,7 @@ func (p *Process) emitItems(items []DispatchItem) {
 			}
 			continue
 		}
+		p.trackUndelivered(item)
 	}
 
 	fireLocal := func(batch []DispatchItem, isOnce bool) {
@@ -1742,7 +1845,7 @@ func (p *Process) pumpDispatch() {
 			deadline = p.sessionDeadline
 		}
 
-		p.busyDispatch[worker] = len(batch)
+		p.busyDispatch[worker] = inFlightBatch{owner: p.owner, items: batch}
 		p.inFlightItems += len(batch)
 		if err := p.Send(worker, msgDispatchBatchReq{
 			owner:     p.owner,
@@ -1750,8 +1853,7 @@ func (p *Process) pumpDispatch() {
 			items:     batch,
 			deadline:  deadline,
 		}); err != nil {
-			delete(p.busyDispatch, worker)
-			p.inFlightItems -= len(batch)
+			p.finishDispatchBatch(worker)
 			p.stats.RemoteDispatchErrors += uint64(len(batch))
 			if !errors.Is(err, gen.ErrProcessUnknown) && !errors.Is(err, gen.ErrProcessTerminated) {
 				if _, known := p.dispatchWorkers[worker]; known {
@@ -1764,14 +1866,7 @@ func (p *Process) pumpDispatch() {
 }
 
 func (p *Process) handleDispatchResp(msg msgDispatchBatchResp) {
-	count, ok := p.busyDispatch[msg.worker]
-	if ok {
-		delete(p.busyDispatch, msg.worker)
-		p.inFlightItems -= count
-		if p.inFlightItems < 0 {
-			p.inFlightItems = 0
-		}
-	}
+	_, ok := p.finishDispatchBatch(msg.worker)
 	p.stats.DispatchedTotal += uint64(msg.sent)
 	if msg.onceSent > 0 {
 		p.stats.OnceDispatchedTotal += uint64(msg.onceSent)
@@ -1788,6 +1883,53 @@ func (p *Process) handleDispatchResp(msg msgDispatchBatchResp) {
 	p.onDispatchCapacity()
 }
 
+// finishDispatchBatch releases a worker's in-flight batch, whether it was delivered or failed.
+func (p *Process) finishDispatchBatch(worker gen.PID) (int, bool) {
+	batch, ok := p.busyDispatch[worker]
+	if !ok {
+		return 0, false
+	}
+	delete(p.busyDispatch, worker)
+	p.inFlightItems = max(p.inFlightItems-len(batch.items), 0)
+	if batch.owner == p.owner {
+		p.untrackUndelivered(batch.items)
+	}
+	return len(batch.items), true
+}
+
+func (p *Process) trackUndelivered(item DispatchItem) {
+	slots := p.undelivered[item.Shard]
+	if slots == nil {
+		slots = make(map[int64]int)
+		p.undelivered[item.Shard] = slots
+	}
+	slots[SlotOf(item.ScheduledAt)]++
+}
+
+func (p *Process) untrackUndelivered(items []DispatchItem) {
+	for _, item := range items {
+		slots := p.undelivered[item.Shard]
+		slot := SlotOf(item.ScheduledAt)
+		if slots[slot] > 1 {
+			slots[slot]--
+			continue
+		}
+		delete(slots, slot)
+		if len(slots) == 0 {
+			delete(p.undelivered, item.Shard)
+		}
+	}
+}
+
+// persistableSlot is the highest slot of the shard whose triggers have all been handed off.
+func (p *Process) persistableSlot(id uint32, sh *shardRuntime) int64 {
+	slot := sh.lastSlot
+	for pending := range p.undelivered[id] {
+		slot = min(slot, pending-1)
+	}
+	return slot
+}
+
 // --- Slot Flushing & Optional Compaction ---
 
 func (p *Process) flushDirtySlots() {
@@ -1796,8 +1938,8 @@ func (p *Process) flushDirtySlots() {
 	}
 	grouped := make(map[int64][]uint32)
 	for id, sh := range p.shards {
-		if sh.hasUnflushedSlot() {
-			grouped[sh.lastSlot] = append(grouped[sh.lastSlot], id)
+		if slot := p.persistableSlot(id, sh); slot >= 0 && slot > sh.flushedSlot {
+			grouped[slot] = append(grouped[slot], id)
 		}
 	}
 	if len(grouped) == 0 {
@@ -2022,12 +2164,7 @@ func (p *Process) handleWorkerDown(msg gen.MessageDownPID) {
 	}
 	if _, known := p.dispatchWorkers[pid]; known {
 		delete(p.dispatchWorkers, pid)
-		if count, ok := p.busyDispatch[pid]; ok {
-			delete(p.busyDispatch, pid)
-			p.inFlightItems -= count
-			if p.inFlightItems < 0 {
-				p.inFlightItems = 0
-			}
+		if count, ok := p.finishDispatchBatch(pid); ok {
 			p.stats.RemoteDispatchErrors += uint64(count)
 		}
 		for i, w := range p.idleDispatch {

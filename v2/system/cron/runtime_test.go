@@ -56,8 +56,8 @@ func TestShardRuntimeHalfBatchAndSlotCompletion(t *testing.T) {
 	if rt.hasDueAt(slot) {
 		t.Fatal("expected no more items due at slot")
 	}
-	if !rt.tryCompleteSlot(slot) || rt.lastSlot != slot || !rt.hasUnflushedSlot() {
-		t.Fatalf("expected slot %d to complete, got lastSlot=%d unflushed=%v", slot, rt.lastSlot, rt.hasUnflushedSlot())
+	if !rt.tryCompleteSlot(slot) || rt.lastSlot != slot || rt.lastSlot <= rt.flushedSlot {
+		t.Fatalf("expected slot %d to complete unflushed, got lastSlot=%d flushedSlot=%d", slot, rt.lastSlot, rt.flushedSlot)
 	}
 
 	// Next minute: verify mutated payload from batch1 did not corrupt recurring entry.

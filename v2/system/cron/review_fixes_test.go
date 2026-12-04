@@ -1098,3 +1098,212 @@ func TestRecurringBurstLargerThanDispatchQueueIsNotDropped(t *testing.T) {
 		return persisted == SlotOf(clk.Now())
 	}, "slot completes after the paced drain")
 }
+
+// A session that expires only locally is closed in storage, so the node reclaims its shards
+// without waiting for the abandoned session's storage TTL.
+func TestLocalSessionLossClosesAbandonedSessionAndReclaimsShards(t *testing.T) {
+	schedClk := newTestClock(time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC))
+	storeClk := newTestClock(schedClk.Now()) // storage time stays put: the old session remains live there
+	store := NewMemoryStore().WithClock(storeClk.Now)
+	const shards = 8
+
+	node := startTestNode(t, "local-loss@localhost")
+	schedPID, err := node.Spawn(Factory(store, nil, SchedulerOptions{
+		ShardCount:           shards,
+		SessionTTL:           time.Minute,
+		SessionRenewInterval: 100 * time.Millisecond,
+		LeaseSafetyMargin:    5 * time.Second,
+		ReconcileInterval:    40 * time.Millisecond,
+		SyncInterval:         5 * time.Second,
+		SlotFlushInterval:    50 * time.Millisecond,
+		InitDelay:            10 * time.Millisecond,
+		CleanupInterval:      -1,
+		Clock:                schedClk.Now,
+	}), gen.ProcessOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitCond(t, 3*time.Second, func() bool {
+		return getStats(t, node, schedPID).ActiveShards == shards
+	}, "all shards active")
+	oldOwner := getStats(t, node, schedPID).Owner
+
+	schedClk.Advance(2 * time.Minute) // pass the local deadline only
+	waitCond(t, 3*time.Second, func() bool {
+		st := getStats(t, node, schedPID)
+		return st.SessionLosses == 1 && st.Owner != oldOwner && st.ActiveShards == shards
+	}, "node reclaimed its shards under a new session")
+
+	if owner, _ := store.ShardStateSnapshot(0); owner == oldOwner {
+		t.Fatalf("shard 0 still owned by abandoned session %s", oldOwner)
+	}
+	res, err := store.TouchSession(context.Background(), oldOwner, time.Minute, false)
+	if !errors.Is(err, ErrSessionLost) {
+		t.Fatalf("abandoned session must be closed in storage: res=%+v err=%v", res, err)
+	}
+}
+
+func routedBurstStore(clk *testClock, n int) *MemoryStore {
+	store := NewMemoryStore().WithClock(clk.Now)
+	for i := 0; i < n; i++ {
+		store.UpsertRecurring(RecurringJob{ID: fmt.Sprintf("r-%03d", i), Shard: 0, Schedule: "* * * * *", TargetKind: TargetActorRoute, Target: gen.Atom(fmt.Sprintf("t-%d", i))})
+	}
+	return store
+}
+
+func drainTestOptions(clk *testClock, trig Trigger) SchedulerOptions {
+	return SchedulerOptions{
+		ShardCount:           1,
+		Trigger:              trig,
+		SessionTTL:           10 * time.Minute,
+		SessionRenewInterval: 100 * time.Millisecond,
+		LeaseSafetyMargin:    5 * time.Second,
+		ReconcileInterval:    40 * time.Millisecond,
+		SyncInterval:         5 * time.Second,
+		SlotFlushInterval:    30 * time.Millisecond,
+		InitDelay:            10 * time.Millisecond,
+		CleanupInterval:      -1,
+		Clock:                clk.Now,
+	}
+}
+
+// The persisted watermark never covers a slot whose routed triggers are still queued or in flight.
+func TestWatermarkWaitsForRoutedTriggersToLeaveDispatch(t *testing.T) {
+	clk := newTestClock(time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC))
+	slot0 := SlotOf(clk.Now())
+	store := routedBurstStore(clk, 10)
+	release := make(chan struct{})
+	var fired atomic.Int64
+	trig := TriggerFunc(func(ctx context.Context, p gen.Process, l RouteLocator, items []DispatchItem) (int, int, error) {
+		select {
+		case <-release:
+		case <-ctx.Done():
+			return 0, len(items), ctx.Err()
+		}
+		fired.Add(int64(len(items)))
+		return len(items), 0, nil
+	})
+	opts := drainTestOptions(clk, trig)
+	opts.DispatchTimeout = time.Minute
+	node := startTestNode(t, "watermark-delivery@localhost")
+	if _, err := node.Spawn(Factory(store, nil, opts), gen.ProcessOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	waitCond(t, 3*time.Second, func() bool {
+		owner, _ := store.ShardStateSnapshot(0)
+		return owner != ""
+	}, "shard acquired")
+	time.Sleep(300 * time.Millisecond) // many flush intervals while the slot's triggers are blocked
+	if _, persisted := store.ShardStateSnapshot(0); persisted >= slot0 {
+		t.Fatalf("watermark %d covers slot %d before its triggers were delivered", persisted, slot0)
+	}
+
+	close(release)
+	waitCond(t, 3*time.Second, func() bool {
+		_, persisted := store.ShardStateSnapshot(0)
+		return fired.Load() == 10 && persisted == slot0
+	}, "watermark advances once triggers are delivered")
+}
+
+// Drain finishes the current minute's routed backlog, then the scheduler starts no new minute.
+func TestDrainDeliversBacklogAndStopsProducing(t *testing.T) {
+	clk := newTestClock(time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC))
+	slot0 := SlotOf(clk.Now())
+	store := routedBurstStore(clk, 500)
+	var fired atomic.Int64
+	trig := TriggerFunc(func(ctx context.Context, p gen.Process, l RouteLocator, items []DispatchItem) (int, int, error) {
+		time.Sleep(5 * time.Millisecond)
+		fired.Add(int64(len(items)))
+		return len(items), 0, nil
+	})
+	opts := drainTestOptions(clk, trig)
+	opts.MaxPendingDispatches = 100
+	opts.DispatchWorkers = 2
+	node := startTestNode(t, "drain-backlog@localhost")
+	schedPID, err := node.SpawnRegister(ProcessName, Factory(store, nil, opts), gen.ProcessOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitCond(t, 3*time.Second, func() bool { return fired.Load() > 0 }, "slot0 started firing")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := Drain(ctx, node); err != nil {
+		t.Fatalf("drain: %v", err)
+	}
+	if fired.Load() != 500 {
+		t.Fatalf("drain returned with %d of 500 triggers delivered", fired.Load())
+	}
+	if st := getStats(t, node, schedPID); st.DroppedDispatches != 0 || st.PendingDispatches != 0 || st.InFlightDispatches != 0 {
+		t.Fatalf("unexpected dispatch state after drain: %+v", st)
+	}
+
+	clk.Set(SlotTime(slot0 + 1))
+	_ = node.Send(schedPID, msgMinuteTick{})
+	time.Sleep(100 * time.Millisecond)
+	if fired.Load() != 500 {
+		t.Fatalf("drained scheduler fired the next minute: %d", fired.Load())
+	}
+	if err := Drain(ctx, node); err != nil {
+		t.Fatalf("repeated drain: %v", err)
+	}
+	waitCond(t, 3*time.Second, func() bool {
+		_, persisted := store.ShardStateSnapshot(0)
+		return persisted == slot0
+	}, "drained slot persisted")
+}
+
+// Triggers still undelivered when a node stops are fired again by the next owner instead of being lost.
+func TestStopWithUndeliveredTriggersLetsNextOwnerRefireSlot(t *testing.T) {
+	clk := newTestClock(time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC))
+	store := routedBurstStore(clk, 20)
+	stuck := TriggerFunc(func(ctx context.Context, p gen.Process, l RouteLocator, items []DispatchItem) (int, int, error) {
+		<-ctx.Done()
+		return 0, len(items), ctx.Err()
+	})
+	opts1 := drainTestOptions(clk, stuck)
+	opts1.DispatchTimeout = time.Minute
+	node1 := startTestNode(t, "stop-stuck@localhost")
+	if _, err := node1.SpawnRegister(ProcessName, Factory(store, nil, opts1), gen.ProcessOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	waitCond(t, 3*time.Second, func() bool {
+		owner, _ := store.ShardStateSnapshot(0)
+		return owner != ""
+	}, "node1 owns shard 0")
+	time.Sleep(100 * time.Millisecond)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	if err := Drain(ctx, node1); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("drain with stuck dispatch should time out, got %v", err)
+	}
+	node1.Stop()
+
+	var fired atomic.Int64
+	ok := TriggerFunc(func(ctx context.Context, p gen.Process, l RouteLocator, items []DispatchItem) (int, int, error) {
+		fired.Add(int64(len(items)))
+		return len(items), 0, nil
+	})
+	node2 := startTestNode(t, "stop-next-owner@localhost")
+	if _, err := node2.Spawn(Factory(store, nil, drainTestOptions(clk, ok)), gen.ProcessOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	waitCond(t, 3*time.Second, func() bool { return fired.Load() == 20 }, "next owner refired the undelivered slot")
+}
+
+func TestDrainWithoutSchedulerReturnsImmediately(t *testing.T) {
+	node := startTestNode(t, "drain-none@localhost")
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := Drain(ctx, node); err != nil {
+		t.Fatalf("drain without scheduler: %v", err)
+	}
+	if _, err := node.SpawnRegister(ProcessName, Factory(nil, nil, SchedulerOptions{}), gen.ProcessOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := Drain(ctx, node); err != nil {
+		t.Fatalf("drain of disabled scheduler: %v", err)
+	}
+}
