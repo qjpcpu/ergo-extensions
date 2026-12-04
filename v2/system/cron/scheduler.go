@@ -51,6 +51,7 @@ type onceTask struct {
 }
 
 type syncAssignment struct {
+	reqID      uint64
 	kind       syncKind
 	scanOnceID uint64
 	shards     []uint32
@@ -78,9 +79,9 @@ type Process struct {
 	touchInFlight   bool
 	acquireInFlight bool
 	advanceInFlight bool
-	advanceShards   []uint32
-	advanceSlot     int64
+	releaseInFlight bool
 	acquireQueue    [][]uint32
+	pendingReleases map[uint32]int64 // shards awaiting confirmed ReleaseShards -> exact release slot
 
 	// Topology & shard ownership
 	ring       *consistentRing
@@ -98,23 +99,29 @@ type Process struct {
 	drainQueued bool
 
 	// Loading / scanning / syncing state
-	activeScans       map[uint64]*scanTask
-	nextScanID        uint64
-	catchUpInFlight   map[uint32]struct{}
-	pollInFlight      bool
-	pollQueue         []uint32
-	pollFollowUp      map[uint32]struct{}
-	compactOnceBusy   bool
-	compactChangeBusy map[uint32]struct{}
+	activeScans          map[uint64]*scanTask
+	nextScanID           uint64
+	nextSyncReqID        uint64
+	catchUpInFlight      map[uint32]struct{}
+	pollInFlight         bool
+	pollQueue            []uint32
+	pollFollowUp         map[uint32]struct{}
+	pollPreferFollowUp   bool
+	compactOncePending   bool
+	compactOnceBusy      bool
+	compactChangeQueue   []uint32
+	compactChangeBusy    map[uint32]struct{}
+	compactPreferChanges bool
 
 	// Monitored local worker actors
-	leaseWorkerPID gen.PID
-	scanWorkers    map[gen.PID]uint64 // pid -> taskID (0 if idle)
-	syncWorkers    map[gen.PID]*syncAssignment
-	idleDispatch   []gen.PID
-	busyDispatch   map[gen.PID]int // pid -> in-flight item count
-	dispatchQueue  *boundedDispatchQueue
-	inFlightItems  int
+	leaseWorkerPID  gen.PID
+	scanWorkers     map[gen.PID]uint64 // pid -> taskID (0 if idle)
+	syncWorkers     map[gen.PID]*syncAssignment
+	dispatchWorkers map[gen.PID]struct{}
+	idleDispatch    []gen.PID
+	busyDispatch    map[gen.PID]int // pid -> in-flight item count
+	dispatchQueue   *boundedDispatchQueue
+	inFlightItems   int
 
 	// Timers
 	cancelTouch     gen.CancelFunc
@@ -160,6 +167,7 @@ func Factory(store Store, locator RouteLocator, options SchedulerOptions) gen.Pr
 			ring:              newConsistentRing(opts.OwnerRingSalt),
 			desired:           make(map[uint32]struct{}),
 			shards:            make(map[uint32]*shardRuntime),
+			pendingReleases:   make(map[uint32]int64),
 			onceTasks:         make(map[uint64]*onceTask),
 			activeScans:       make(map[uint64]*scanTask),
 			catchUpInFlight:   make(map[uint32]struct{}),
@@ -167,14 +175,14 @@ func Factory(store Store, locator RouteLocator, options SchedulerOptions) gen.Pr
 			compactChangeBusy: make(map[uint32]struct{}),
 			scanWorkers:       make(map[gen.PID]uint64),
 			syncWorkers:       make(map[gen.PID]*syncAssignment),
+			dispatchWorkers:   make(map[gen.PID]struct{}),
 			busyDispatch:      make(map[gen.PID]int),
-			dispatchQueue:     newBoundedDispatchQueue(opts.MaxPendingDispatches),
 		}
 	}
 }
 
 func (p *Process) now() time.Time {
-	return p.clock().UTC()
+	return p.clock()
 }
 
 func (p *Process) Init(args ...any) error {
@@ -258,12 +266,14 @@ func (p *Process) HandleMessage(from gen.PID, message any) error {
 	case msgCleanupTick:
 		p.cancelCleanup = nil
 		p.scheduleCleanupTick()
-		p.pumpCompaction()
+		p.startCompactionRound()
 	case msgRetryOnce:
 		p.retryOnceTask(msg)
 	case msgDispatchWorkerReady:
-		p.idleDispatch = append(p.idleDispatch, msg.worker)
-		p.pumpDispatch()
+		if _, known := p.dispatchWorkers[msg.worker]; known {
+			p.idleDispatch = append(p.idleDispatch, msg.worker)
+			p.pumpDispatch()
+		}
 	case msgDispatchBatchResp:
 		p.handleDispatchResp(msg)
 	case gen.MessageDownPID:
@@ -292,12 +302,24 @@ func (p *Process) Terminate(reason error) {
 	ctx, cancel := context.WithTimeout(context.Background(), p.options.ShutdownTimeout)
 	defer cancel()
 
-	// Flush dirty last_slot watermarks grouped by slot before closing session.
-	grouped := make(map[int64][]uint32)
+	// Flush all unacknowledged last_slot watermarks (including in-flight AdvanceSlots and pending releases)
+	// grouped by slot before closing session.
+	shardFlushSlot := make(map[uint32]int64)
 	for id, sh := range p.shards {
-		if sh.dirtySlot && sh.lastSlot >= 0 {
-			grouped[sh.lastSlot] = append(grouped[sh.lastSlot], id)
+		if sh.hasUnflushedSlot() {
+			shardFlushSlot[id] = sh.lastSlot
 		}
+	}
+	for id, slot := range p.pendingReleases {
+		if slot >= 0 {
+			if prev, exists := shardFlushSlot[id]; !exists || slot > prev {
+				shardFlushSlot[id] = slot
+			}
+		}
+	}
+	grouped := make(map[int64][]uint32)
+	for id, slot := range shardFlushSlot {
+		grouped[slot] = append(grouped[slot], id)
 	}
 	for slot, ids := range grouped {
 		sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
@@ -314,10 +336,13 @@ func (p *Process) bootstrap() {
 	if p.store == nil {
 		return
 	}
+	if p.dispatchQueue == nil {
+		p.dispatchQueue = newBoundedDispatchQueue(p.options.MaxPendingDispatches)
+	}
 	p.activeSlot = SlotOf(p.now())
+	p.newSessionIdentity()
 	p.resetOnceRound()
 	p.ensureWorkers()
-	p.newSessionIdentity()
 	p.startTouchSession()
 	p.scheduleNextMinuteTick()
 	p.scheduleSyncTick()
@@ -339,12 +364,10 @@ func (p *Process) ensureWorkers() {
 			break
 		}
 	}
-	totalDispatch := len(p.idleDispatch) + len(p.busyDispatch)
-	for totalDispatch < p.options.DispatchWorkers {
+	for len(p.dispatchWorkers) < p.options.DispatchWorkers {
 		if !p.spawnDispatchWorker() {
 			break
 		}
-		totalDispatch++
 	}
 }
 
@@ -412,6 +435,7 @@ func (p *Process) spawnDispatchWorker() bool {
 		p.Node().Kill(pid)
 		return false
 	}
+	p.dispatchWorkers[pid] = struct{}{}
 	return true
 }
 
@@ -428,9 +452,9 @@ func (p *Process) newSessionIdentity() {
 	p.touchInFlight = false
 	p.acquireInFlight = false
 	p.advanceInFlight = false
-	p.advanceShards = nil
-	p.advanceSlot = -1
+	p.releaseInFlight = false
 	p.acquireQueue = nil
+	clear(p.pendingReleases)
 }
 
 func (p *Process) isSessionValidLocally(now time.Time) bool {
@@ -444,11 +468,15 @@ func (p *Process) handleSessionLost(reason string) {
 	}
 	p.dropAllShards()
 	p.newSessionIdentity()
+	p.resetOnceRound()
 	p.scheduleTouch(p.options.ReconcileInterval)
 }
 
 func (p *Process) dropAllShards() {
-	p.resetOnceRound()
+	p.cancelOnceRound()
+	if p.dispatchQueue != nil {
+		p.dispatchQueue.Clear()
+	}
 	for _, task := range p.activeScans {
 		if task.cancel != nil {
 			task.cancel()
@@ -458,14 +486,21 @@ func (p *Process) dropAllShards() {
 	for pid := range p.scanWorkers {
 		p.scanWorkers[pid] = 0
 	}
+	for pid := range p.syncWorkers {
+		p.syncWorkers[pid] = nil
+	}
 	clear(p.shards)
 	clear(p.desired)
+	clear(p.pendingReleases)
+	p.releaseInFlight = false
 	clear(p.catchUpInFlight)
 	clear(p.pollFollowUp)
 	clear(p.compactChangeBusy)
 	p.pollInFlight = false
 	p.pollQueue = nil
+	p.compactOncePending = false
 	p.compactOnceBusy = false
+	p.compactChangeQueue = nil
 }
 
 func (p *Process) startTouchSession() {
@@ -515,8 +550,9 @@ func (p *Process) handleTouchResp(msg msgLeaseTouchResp) {
 	}
 
 	validFor := msg.result.ValidFor
-	if validFor <= 0 {
-		validFor = p.options.SessionTTL
+	if validFor <= p.options.LeaseSafetyMargin {
+		p.handleSessionLost("touch response confirmed insufficient remaining validity")
+		return
 	}
 	newDeadline := msg.reqStart.Add(validFor - p.options.LeaseSafetyMargin)
 	now := p.now()
@@ -532,7 +568,20 @@ func (p *Process) handleTouchResp(msg msgLeaseTouchResp) {
 
 	p.sessionActive = true
 	p.sessionDeadline = newDeadline
-	p.scheduleTouch(jitterDuration(p.options.SessionRenewInterval, 10))
+
+	remaining := newDeadline.Sub(now)
+	delay := jitterDuration(p.options.SessionRenewInterval, 10)
+	safeCap := remaining - p.options.OperationTimeout
+	if safeCap <= 0 {
+		safeCap = remaining / 2
+	}
+	if delay > safeCap {
+		delay = safeCap
+	}
+	if delay < 0 {
+		delay = 0
+	}
+	p.scheduleTouch(delay)
 
 	p.ring.update(msg.result.ActiveOwners)
 	p.reconcileShards()
@@ -549,8 +598,7 @@ func (p *Process) reconcileShards() {
 	desired := p.ring.desiredShards(p.Node().Name(), p.options.ShardCount)
 	p.desired = desired
 
-	// Release shards no longer desired, grouped by exact lastSlot.
-	releaseGroups := make(map[int64][]uint32)
+	// Queue shards no longer desired for release with their exact watermark until storage confirms.
 	for id, sh := range p.shards {
 		if _, ok := desired[id]; ok {
 			continue
@@ -563,19 +611,20 @@ func (p *Process) reconcileShards() {
 		delete(p.catchUpInFlight, id)
 		delete(p.pollFollowUp, id)
 		delete(p.compactChangeBusy, id)
-		releaseGroups[slot] = append(releaseGroups[slot], id)
+		p.recordPendingRelease(id, slot)
 	}
-	for slot, ids := range releaseGroups {
-		sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
-		p.sendReleaseBatches(ids, slot)
-	}
+	p.pumpReleases()
 
-	// Collect desired shards not yet owned.
+	// Collect desired shards not yet owned and not currently awaiting release confirmation.
 	missing := make([]uint32, 0)
 	for id := range desired {
-		if _, ok := p.shards[id]; !ok {
-			missing = append(missing, id)
+		if _, ok := p.shards[id]; ok {
+			continue
 		}
+		if _, releasing := p.pendingReleases[id]; releasing {
+			continue
+		}
+		missing = append(missing, id)
 	}
 	sort.Slice(missing, func(i, j int) bool { return missing[i] < missing[j] })
 	if len(missing) > 0 {
@@ -587,19 +636,48 @@ func (p *Process) reconcileShards() {
 	p.maybeScheduleReconcile()
 }
 
-func (p *Process) sendReleaseBatches(ids []uint32, slot int64) {
-	if len(ids) == 0 || p.leaseWorkerPID == (gen.PID{}) {
+func (p *Process) recordPendingRelease(shard uint32, slot int64) {
+	if prev, exists := p.pendingReleases[shard]; exists && prev > slot {
 		return
 	}
-	for start := 0; start < len(ids); start += p.options.ShardOpBatchSize {
-		batch := append([]uint32(nil), ids[start:min(start+p.options.ShardOpBatchSize, len(ids))]...)
-		_ = p.Send(p.leaseWorkerPID, msgLeaseReleaseReq{
-			parentCtx: p.sessionCtx,
-			owner:     p.owner,
-			shards:    batch,
-			slot:      slot,
-			timeout:   p.options.OperationTimeout,
-		})
+	p.pendingReleases[shard] = slot
+}
+
+func (p *Process) pumpReleases() {
+	if p.releaseInFlight || len(p.pendingReleases) == 0 || !p.isSessionValidLocally(p.now()) {
+		return
+	}
+	if p.leaseWorkerPID == (gen.PID{}) && !p.spawnLeaseWorker() {
+		p.maybeScheduleReconcile()
+		return
+	}
+
+	grouped := make(map[int64][]uint32)
+	var targetSlot int64
+	first := true
+	for id, slot := range p.pendingReleases {
+		grouped[slot] = append(grouped[slot], id)
+		if first || slot < targetSlot {
+			targetSlot = slot
+			first = false
+		}
+	}
+	ids := grouped[targetSlot]
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	if len(ids) > p.options.ShardOpBatchSize {
+		ids = ids[:p.options.ShardOpBatchSize]
+	}
+	batch := append([]uint32(nil), ids...)
+	p.releaseInFlight = true
+	if err := p.Send(p.leaseWorkerPID, msgLeaseReleaseReq{
+		parentCtx: p.sessionCtx,
+		owner:     p.owner,
+		shards:    batch,
+		slot:      targetSlot,
+		timeout:   p.options.OperationTimeout,
+	}); err != nil {
+		p.releaseInFlight = false
+		p.maybeScheduleReconcile()
 	}
 }
 
@@ -655,19 +733,22 @@ func (p *Process) handleAcquireResp(msg msgLeaseAcquireResp) {
 		return
 	}
 
-	var unwanted []uint32
+	unwanted := false
 	for _, acq := range msg.acquired {
 		if _, ok := p.desired[acq.Shard]; !ok {
-			unwanted = append(unwanted, acq.Shard)
+			p.recordPendingRelease(acq.Shard, -1)
+			unwanted = true
+			continue
+		}
+		if _, releasing := p.pendingReleases[acq.Shard]; releasing {
 			continue
 		}
 		if _, exists := p.shards[acq.Shard]; !exists {
 			p.shards[acq.Shard] = newShardRuntime(acq.Shard, acq.LastSlot)
 		}
 	}
-	if len(unwanted) > 0 {
-		sort.Slice(unwanted, func(i, j int) bool { return unwanted[i] < unwanted[j] })
-		p.sendReleaseBatches(unwanted, -1)
+	if unwanted {
+		p.pumpReleases()
 	}
 
 	p.pumpAcquire()
@@ -680,17 +761,18 @@ func (p *Process) handleAdvanceResp(msg msgLeaseAdvanceResp) {
 		return
 	}
 	p.advanceInFlight = false
-	p.advanceShards = nil
-	p.advanceSlot = -1
 	if msg.err != nil {
-		// Re-mark shards dirty so next flush retries.
-		for _, id := range msg.shards {
-			if sh, ok := p.shards[id]; ok && sh.lastSlot >= msg.slot {
-				sh.dirtySlot = true
-			}
+		if errors.Is(msg.err, ErrSessionLost) {
+			p.handleSessionLost("advance slots returned ErrSessionLost")
+			return
 		}
 		p.safeLogError("cron advance slots failed: %v", msg.err)
 		return
+	}
+	for _, id := range msg.shards {
+		if sh, ok := p.shards[id]; ok && sh.flushedSlot < msg.slot {
+			sh.flushedSlot = msg.slot
+		}
 	}
 	p.flushDirtySlots()
 }
@@ -699,16 +781,30 @@ func (p *Process) handleReleaseResp(msg msgLeaseReleaseResp) {
 	if msg.owner != p.owner {
 		return
 	}
+	p.releaseInFlight = false
 	if msg.err != nil {
+		if errors.Is(msg.err, ErrSessionLost) {
+			p.handleSessionLost("release shards returned ErrSessionLost")
+			return
+		}
 		p.safeLogError("cron release shards failed: %v", msg.err)
+		p.maybeScheduleReconcile()
+		return
 	}
+	for _, id := range msg.shards {
+		if slot, ok := p.pendingReleases[id]; ok && slot == msg.slot {
+			delete(p.pendingReleases, id)
+		}
+	}
+	p.pumpReleases()
+	p.maybeScheduleReconcile()
 }
 
 func (p *Process) maybeScheduleReconcile() {
 	if !p.sessionActive {
 		return
 	}
-	needRetry := len(p.acquireQueue) > 0
+	needRetry := len(p.acquireQueue) > 0 || len(p.pendingReleases) > 0
 	if !needRetry {
 		for id := range p.desired {
 			sh, ok := p.shards[id]
@@ -798,7 +894,7 @@ func (p *Process) pumpScans() {
 }
 
 func (p *Process) handleScanPageResp(msg msgScanPageResp) {
-	if _, exists := p.scanWorkers[msg.worker]; exists {
+	if assignedTaskID, exists := p.scanWorkers[msg.worker]; exists && assignedTaskID == msg.taskID {
 		p.scanWorkers[msg.worker] = 0
 	}
 	if msg.owner != p.owner {
@@ -861,7 +957,7 @@ func (p *Process) handleScanPageResp(msg msgScanPageResp) {
 	task.needAnchor = false
 
 	worker := msg.worker
-	if _, ok := p.scanWorkers[worker]; !ok {
+	if assignedTaskID, ok := p.scanWorkers[worker]; !ok || assignedTaskID != 0 {
 		worker, ok = p.idleScanWorker()
 		if !ok {
 			p.failScanTask(task.id, gen.PID{})
@@ -887,7 +983,7 @@ func (p *Process) handleScanPageResp(msg msgScanPageResp) {
 
 func (p *Process) failScanTask(taskID uint64, worker gen.PID) {
 	if worker != (gen.PID{}) {
-		if _, ok := p.scanWorkers[worker]; ok {
+		if assignedTaskID, ok := p.scanWorkers[worker]; ok && assignedTaskID == taskID {
 			p.scanWorkers[worker] = 0
 		}
 	}
@@ -947,8 +1043,11 @@ func (p *Process) pumpCatchUp() {
 			shardIDs[i] = c.Shard
 			p.catchUpInFlight[c.Shard] = struct{}{}
 		}
-		p.syncWorkers[worker] = &syncAssignment{kind: syncKindCatchUp, shards: shardIDs}
+		p.nextSyncReqID++
+		reqID := p.nextSyncReqID
+		p.syncWorkers[worker] = &syncAssignment{reqID: reqID, kind: syncKindCatchUp, shards: shardIDs}
 		if err := p.Send(worker, msgSyncPollReq{
+			reqID:     reqID,
 			kind:      syncKindCatchUp,
 			owner:     p.owner,
 			parentCtx: p.sessionCtx,
@@ -979,47 +1078,102 @@ func (p *Process) pumpActivePoll() {
 		return
 	}
 
-	var cursors []ShardSyncCursor
-	loadIDs := make(map[uint32]uint64)
-	// Prioritize shards that returned HasMore on previous poll.
-	if len(p.pollFollowUp) > 0 {
+	batchLimit := p.options.ShardOpBatchSize
+	if batchLimit <= 0 {
+		batchLimit = 200
+	}
+
+	if len(p.pollQueue) == 0 {
+		for id, sh := range p.shards {
+			if sh.state == shardActive {
+				p.pollQueue = append(p.pollQueue, id)
+			}
+		}
+		sort.Slice(p.pollQueue, func(i, j int) bool { return p.pollQueue[i] < p.pollQueue[j] })
+	}
+
+	cursors := make([]ShardSyncCursor, 0, batchLimit)
+	loadIDs := make(map[uint32]uint64, batchLimit)
+	seen := make(map[uint32]struct{}, batchLimit)
+
+	addShard := func(id uint32) bool {
+		if _, dup := seen[id]; dup {
+			return false
+		}
+		sh, ok := p.shards[id]
+		if !ok || sh.state != shardActive {
+			return false
+		}
+		seen[id] = struct{}{}
+		cursors = append(cursors, ShardSyncCursor{Shard: id, Cursor: sh.syncCursor})
+		loadIDs[id] = sh.loadID
+		return true
+	}
+
+	takeFollowUp := func(capCount int) {
+		if capCount <= 0 || len(p.pollFollowUp) == 0 {
+			return
+		}
 		ids := make([]uint32, 0, len(p.pollFollowUp))
 		for id := range p.pollFollowUp {
 			ids = append(ids, id)
 		}
 		sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+		taken := 0
 		for _, id := range ids {
-			delete(p.pollFollowUp, id)
-			sh, ok := p.shards[id]
-			if !ok || sh.state != shardActive {
-				continue
-			}
-			cursors = append(cursors, ShardSyncCursor{Shard: id, Cursor: sh.syncCursor})
-			loadIDs[id] = sh.loadID
-			if len(cursors) >= p.options.ShardOpBatchSize {
+			if taken >= capCount {
 				break
 			}
-		}
-	} else {
-		if len(p.pollQueue) == 0 {
-			for id, sh := range p.shards {
-				if sh.state == shardActive {
-					p.pollQueue = append(p.pollQueue, id)
-				}
+			delete(p.pollFollowUp, id)
+			if addShard(id) {
+				taken++
 			}
-			sort.Slice(p.pollQueue, func(i, j int) bool { return p.pollQueue[i] < p.pollQueue[j] })
-		}
-		for len(p.pollQueue) > 0 && len(cursors) < p.options.ShardOpBatchSize {
-			id := p.pollQueue[0]
-			p.pollQueue = p.pollQueue[1:]
-			sh, ok := p.shards[id]
-			if !ok || sh.state != shardActive {
-				continue
-			}
-			cursors = append(cursors, ShardSyncCursor{Shard: id, Cursor: sh.syncCursor})
-			loadIDs[id] = sh.loadID
 		}
 	}
+
+	takeQueue := func(capCount int) {
+		taken := 0
+		for len(p.pollQueue) > 0 && taken < capCount {
+			id := p.pollQueue[0]
+			p.pollQueue = p.pollQueue[1:]
+			if addShard(id) {
+				taken++
+			}
+		}
+	}
+
+	// Interleave follow-up pages with normal pollQueue so a hot shard cannot starve other shards.
+	hasFollowUp := len(p.pollFollowUp) > 0
+	hasQueue := len(p.pollQueue) > 0
+	switch {
+	case hasFollowUp && hasQueue:
+		if batchLimit == 1 {
+			p.pollPreferFollowUp = !p.pollPreferFollowUp
+			if p.pollPreferFollowUp {
+				takeFollowUp(1)
+				if len(cursors) == 0 {
+					takeQueue(1)
+				}
+			} else {
+				takeQueue(1)
+				if len(cursors) == 0 {
+					takeFollowUp(1)
+				}
+			}
+		} else {
+			followCap := batchLimit / 2
+			takeFollowUp(followCap)
+			takeQueue(batchLimit - len(cursors))
+			if len(cursors) < batchLimit {
+				takeFollowUp(batchLimit - len(cursors))
+			}
+		}
+	case hasFollowUp:
+		takeFollowUp(batchLimit)
+	default:
+		takeQueue(batchLimit)
+	}
+
 	if len(cursors) == 0 {
 		return
 	}
@@ -1028,8 +1182,11 @@ func (p *Process) pumpActivePoll() {
 		shardIDs[i] = c.Shard
 	}
 	p.pollInFlight = true
-	p.syncWorkers[worker] = &syncAssignment{kind: syncKindPoll, shards: shardIDs}
+	p.nextSyncReqID++
+	reqID := p.nextSyncReqID
+	p.syncWorkers[worker] = &syncAssignment{reqID: reqID, kind: syncKindPoll, shards: shardIDs}
 	if err := p.Send(worker, msgSyncPollReq{
+		reqID:     reqID,
 		kind:      syncKindPoll,
 		owner:     p.owner,
 		parentCtx: p.sessionCtx,
@@ -1044,8 +1201,11 @@ func (p *Process) pumpActivePoll() {
 }
 
 func (p *Process) handleSyncPollResp(msg msgSyncPollResp) {
-	if _, ok := p.syncWorkers[msg.worker]; ok {
+	if assigned, ok := p.syncWorkers[msg.worker]; ok && assigned != nil && assigned.reqID == msg.reqID {
 		p.syncWorkers[msg.worker] = nil
+	}
+	if msg.owner != p.owner {
+		return
 	}
 	if msg.kind == syncKindCatchUp {
 		for _, id := range msg.requested {
@@ -1053,10 +1213,6 @@ func (p *Process) handleSyncPollResp(msg msgSyncPollResp) {
 		}
 	} else if msg.kind == syncKindPoll {
 		p.pollInFlight = false
-	}
-
-	if msg.owner != p.owner {
-		return
 	}
 
 	if msg.err != nil {
@@ -1166,17 +1322,23 @@ func (p *Process) handleSyncPollResp(msg msgSyncPollResp) {
 
 // --- Minute Tick, Skip Rollover, One-Shot Pull, and Micro-Batch Draining ---
 
-func (p *Process) resetOnceRound() {
+func (p *Process) cancelOnceRound() {
 	if p.onceCancel != nil {
 		p.onceCancel()
+		p.onceCancel = nil
 	}
+	p.onceCtx = nil
 	p.onceRoundID++
+	clear(p.onceTasks)
+}
+
+func (p *Process) resetOnceRound() {
+	p.cancelOnceRound()
 	parent := p.sessionCtx
 	if parent == nil {
 		parent = context.Background()
 	}
 	p.onceCtx, p.onceCancel = context.WithCancel(parent)
-	clear(p.onceTasks)
 }
 
 func (p *Process) onMinuteTick(now time.Time) {
@@ -1260,8 +1422,11 @@ func (p *Process) dispatchOnceTask(task *onceTask) {
 		_, _ = p.SendAfter(p.PID(), msgRetryOnce{roundID: task.roundID, taskID: task.id}, 50*time.Millisecond)
 		return
 	}
-	p.syncWorkers[worker] = &syncAssignment{kind: syncKindOnce, scanOnceID: task.id, shards: task.shards}
+	p.nextSyncReqID++
+	reqID := p.nextSyncReqID
+	p.syncWorkers[worker] = &syncAssignment{reqID: reqID, kind: syncKindOnce, scanOnceID: task.id, shards: task.shards}
 	if err := p.Send(worker, msgScanOnceReq{
+		reqID:     reqID,
 		taskID:    task.id,
 		roundID:   task.roundID,
 		owner:     p.owner,
@@ -1290,7 +1455,7 @@ func (p *Process) retryOnceTask(msg msgRetryOnce) {
 }
 
 func (p *Process) handleScanOnceResp(msg msgScanOnceResp) {
-	if _, ok := p.syncWorkers[msg.worker]; ok {
+	if assigned, ok := p.syncWorkers[msg.worker]; ok && assigned != nil && assigned.reqID == msg.reqID {
 		p.syncWorkers[msg.worker] = nil
 	}
 	defer func() {
@@ -1410,7 +1575,7 @@ func (p *Process) drainDue() {
 
 	for _, id := range shardIDs {
 		sh := p.shards[id]
-		if sh.state != shardActive {
+		if sh.state != shardActive || sh.lastSlot >= p.activeSlot {
 			continue
 		}
 		if budget > 0 && sh.hasDueAt(p.activeSlot) {
@@ -1434,11 +1599,19 @@ func (p *Process) drainDue() {
 }
 
 func (p *Process) emitItems(items []DispatchItem) {
-	var localItems []DispatchItem
+	var localRecurring []DispatchItem
+	var localOnce []DispatchItem
 	for _, item := range items {
 		if !p.useCustom && item.TargetKind == TargetLocalProcess {
-			localItems = append(localItems, item)
+			if item.Once {
+				localOnce = append(localOnce, item)
+			} else {
+				localRecurring = append(localRecurring, item)
+			}
 			continue
+		}
+		if p.dispatchQueue == nil {
+			p.dispatchQueue = newBoundedDispatchQueue(p.options.MaxPendingDispatches)
 		}
 		if !p.dispatchQueue.Push(item, p.inFlightItems) {
 			p.stats.DroppedDispatches++
@@ -1449,33 +1622,32 @@ func (p *Process) emitItems(items []DispatchItem) {
 		}
 	}
 
-	if len(localItems) > 0 {
-		sent, failed, err := p.trigger.Fire(context.Background(), p, p.locator, localItems)
+	fireLocal := func(batch []DispatchItem, isOnce bool) {
+		if len(batch) == 0 {
+			return
+		}
+		sent, failed, err := p.trigger.Fire(context.Background(), p, p.locator, batch)
 		p.stats.DispatchedTotal += uint64(sent)
-		if sent > 0 {
-			onceTotal := 0
-			for _, it := range localItems {
-				if it.Once {
-					onceTotal++
-				}
-			}
-			if onceTotal > sent {
-				onceTotal = sent
-			}
-			p.stats.OnceDispatchedTotal += uint64(onceTotal)
+		if isOnce && sent > 0 {
+			p.stats.OnceDispatchedTotal += uint64(sent)
 		}
 		if failed > 0 {
 			p.stats.LocalSendFailures += uint64(failed)
-			if n := p.localErrLogCount.Add(1); n == 1 || n%100 == 0 {
+			if n := p.localErrLogCount.Add(1); n == 1 || n%1000 == 0 {
 				p.safeLogWarning("cron local send failed (%d failures, sample err: %v)", failed, err)
 			}
 		}
 	}
+	fireLocal(localRecurring, false)
+	fireLocal(localOnce, true)
 
 	p.pumpDispatch()
 }
 
 func (p *Process) pumpDispatch() {
+	if !p.isSessionValidLocally(p.now()) || p.dispatchQueue == nil {
+		return
+	}
 	const workerBatchLimit = 64
 	for len(p.idleDispatch) > 0 && p.dispatchQueue.Len() > 0 {
 		batch := p.dispatchQueue.PopBatch(workerBatchLimit)
@@ -1487,19 +1659,27 @@ func (p *Process) pumpDispatch() {
 		p.idleDispatch = p.idleDispatch[:last]
 
 		deadline := p.now().Add(p.options.DispatchTimeout)
-		if p.sessionActive && !p.sessionDeadline.IsZero() && p.sessionDeadline.Before(deadline) {
+		if !p.sessionDeadline.IsZero() && p.sessionDeadline.Before(deadline) {
 			deadline = p.sessionDeadline
 		}
 
 		p.busyDispatch[worker] = len(batch)
 		p.inFlightItems += len(batch)
 		if err := p.Send(worker, msgDispatchBatchReq{
-			items:    batch,
-			deadline: deadline,
+			owner:     p.owner,
+			parentCtx: p.sessionCtx,
+			items:     batch,
+			deadline:  deadline,
 		}); err != nil {
 			delete(p.busyDispatch, worker)
 			p.inFlightItems -= len(batch)
 			p.stats.RemoteDispatchErrors += uint64(len(batch))
+			if !errors.Is(err, gen.ErrProcessUnknown) && !errors.Is(err, gen.ErrProcessTerminated) {
+				if _, known := p.dispatchWorkers[worker]; known {
+					p.idleDispatch = append(p.idleDispatch, worker)
+				}
+				return
+			}
 		}
 	}
 }
@@ -1514,18 +1694,16 @@ func (p *Process) handleDispatchResp(msg msgDispatchBatchResp) {
 		}
 	}
 	p.stats.DispatchedTotal += uint64(msg.sent)
-	if msg.once > 0 && msg.sent > 0 {
-		onceSent := msg.once
-		if onceSent > msg.sent {
-			onceSent = msg.sent
-		}
-		p.stats.OnceDispatchedTotal += uint64(onceSent)
+	if msg.onceSent > 0 {
+		p.stats.OnceDispatchedTotal += uint64(msg.onceSent)
 	}
 	if msg.failed > 0 {
 		p.stats.RemoteDispatchErrors += uint64(msg.failed)
 	}
 	if ok {
-		p.idleDispatch = append(p.idleDispatch, msg.worker)
+		if _, known := p.dispatchWorkers[msg.worker]; known {
+			p.idleDispatch = append(p.idleDispatch, msg.worker)
+		}
 	}
 	p.pumpDispatch()
 }
@@ -1538,7 +1716,7 @@ func (p *Process) flushDirtySlots() {
 	}
 	grouped := make(map[int64][]uint32)
 	for id, sh := range p.shards {
-		if sh.dirtySlot && sh.lastSlot >= 0 {
+		if sh.hasUnflushedSlot() {
 			grouped[sh.lastSlot] = append(grouped[sh.lastSlot], id)
 		}
 	}
@@ -1557,12 +1735,7 @@ func (p *Process) flushDirtySlots() {
 	if len(ids) > p.options.ShardOpBatchSize {
 		ids = ids[:p.options.ShardOpBatchSize]
 	}
-	for _, id := range ids {
-		p.shards[id].dirtySlot = false
-	}
 	p.advanceInFlight = true
-	p.advanceShards = ids
-	p.advanceSlot = targetSlot
 	if err := p.Send(p.leaseWorkerPID, msgLeaseAdvanceReq{
 		parentCtx: p.sessionCtx,
 		owner:     p.owner,
@@ -1571,91 +1744,140 @@ func (p *Process) flushDirtySlots() {
 		timeout:   p.options.OperationTimeout,
 	}); err != nil {
 		p.advanceInFlight = false
-		p.advanceShards = nil
-		p.advanceSlot = -1
-		for _, id := range ids {
-			if sh, ok := p.shards[id]; ok {
-				sh.dirtySlot = true
-			}
+	}
+}
+
+func (p *Process) startCompactionRound() {
+	if p.compactable == nil || !p.isSessionValidLocally(p.now()) {
+		return
+	}
+	if p.options.OnceRetention > 0 && !p.compactOnceBusy {
+		if sh0, ok := p.shards[0]; ok && sh0.state == shardActive {
+			p.compactOncePending = true
 		}
 	}
+	if len(p.compactChangeQueue) == 0 {
+		for id, sh := range p.shards {
+			if sh.state == shardActive && sh.syncCursor != "" && sh.syncCursor != "0" {
+				p.compactChangeQueue = append(p.compactChangeQueue, id)
+			}
+		}
+		sort.Slice(p.compactChangeQueue, func(i, j int) bool { return p.compactChangeQueue[i] < p.compactChangeQueue[j] })
+	}
+	p.pumpCompaction()
 }
 
 func (p *Process) pumpCompaction() {
 	if p.compactable == nil || !p.isSessionValidLocally(p.now()) {
 		return
 	}
-	// 1. CompactOnce: only executed by the node holding active Shard 0.
-	if p.options.OnceRetention > 0 && !p.compactOnceBusy {
-		if sh0, ok := p.shards[0]; ok && sh0.state == shardActive {
-			if worker, ok := p.idleSyncWorker(); ok {
-				beforeSlot := SlotOf(p.now().Add(-p.options.OnceRetention))
-				p.compactOnceBusy = true
-				p.syncWorkers[worker] = &syncAssignment{kind: syncKindCompactOnce}
-				if err := p.Send(worker, msgCompactReq{
-					kind:       syncKindCompactOnce,
-					owner:      p.owner,
-					parentCtx:  p.sessionCtx,
-					beforeSlot: beforeSlot,
-					timeout:    p.options.OperationTimeout,
-				}); err != nil {
-					p.compactOnceBusy = false
-					p.syncWorkers[worker] = nil
-				}
-			}
+
+	dispatchOnce := func(worker gen.PID) bool {
+		if !p.compactOncePending || p.compactOnceBusy || p.options.OnceRetention <= 0 {
+			p.compactOncePending = false
+			return false
 		}
+		sh0, ok := p.shards[0]
+		if !ok || sh0.state != shardActive {
+			p.compactOncePending = false
+			return false
+		}
+		beforeSlot := SlotOf(p.now().Add(-p.options.OnceRetention))
+		p.compactOncePending = false
+		p.compactOnceBusy = true
+		p.nextSyncReqID++
+		reqID := p.nextSyncReqID
+		p.syncWorkers[worker] = &syncAssignment{reqID: reqID, kind: syncKindCompactOnce}
+		if err := p.Send(worker, msgCompactReq{
+			reqID:      reqID,
+			kind:       syncKindCompactOnce,
+			owner:      p.owner,
+			parentCtx:  p.sessionCtx,
+			beforeSlot: beforeSlot,
+			timeout:    p.options.OperationTimeout,
+		}); err != nil {
+			p.compactOnceBusy = false
+			p.compactOncePending = true
+			p.syncWorkers[worker] = nil
+			return false
+		}
+		return true
 	}
 
-	// 2. CompactChanges: per active shard whose syncCursor advanced since last compaction.
-	for id, sh := range p.shards {
-		if sh.state != shardActive || sh.syncCursor == "" || sh.syncCursor == "0" || sh.syncCursor == sh.lastCompactSeq {
-			continue
+	dispatchNextChange := func(worker gen.PID) bool {
+		for len(p.compactChangeQueue) > 0 {
+			id := p.compactChangeQueue[0]
+			p.compactChangeQueue = p.compactChangeQueue[1:]
+			sh, ok := p.shards[id]
+			if !ok || sh.state != shardActive || sh.syncCursor == "" || sh.syncCursor == "0" {
+				continue
+			}
+			if _, busy := p.compactChangeBusy[id]; busy {
+				continue
+			}
+			p.compactChangeBusy[id] = struct{}{}
+			p.nextSyncReqID++
+			reqID := p.nextSyncReqID
+			p.syncWorkers[worker] = &syncAssignment{reqID: reqID, kind: syncKindCompactChanges, shards: []uint32{id}}
+			if err := p.Send(worker, msgCompactReq{
+				reqID:         reqID,
+				kind:          syncKindCompactChanges,
+				owner:         p.owner,
+				parentCtx:     p.sessionCtx,
+				shard:         id,
+				appliedCursor: sh.syncCursor,
+				timeout:       p.options.OperationTimeout,
+			}); err != nil {
+				delete(p.compactChangeBusy, id)
+				p.syncWorkers[worker] = nil
+				return false
+			}
+			return true
 		}
-		if _, busy := p.compactChangeBusy[id]; busy {
-			continue
-		}
+		return false
+	}
+
+	for p.compactOncePending || len(p.compactChangeQueue) > 0 {
 		worker, ok := p.idleSyncWorker()
 		if !ok {
 			return
 		}
-		p.compactChangeBusy[id] = struct{}{}
-		p.syncWorkers[worker] = &syncAssignment{kind: syncKindCompactChanges, shards: []uint32{id}}
-		if err := p.Send(worker, msgCompactReq{
-			kind:          syncKindCompactChanges,
-			owner:         p.owner,
-			parentCtx:     p.sessionCtx,
-			shard:         id,
-			appliedCursor: sh.syncCursor,
-			timeout:       p.options.OperationTimeout,
-		}); err != nil {
-			delete(p.compactChangeBusy, id)
-			p.syncWorkers[worker] = nil
+		p.compactPreferChanges = !p.compactPreferChanges
+		var dispatched bool
+		if p.compactPreferChanges {
+			dispatched = dispatchNextChange(worker)
+			if !dispatched {
+				dispatched = dispatchOnce(worker)
+			}
+		} else {
+			dispatched = dispatchOnce(worker)
+			if !dispatched {
+				dispatched = dispatchNextChange(worker)
+			}
+		}
+		if !dispatched {
 			return
 		}
 	}
 }
 
 func (p *Process) handleCompactResp(msg msgCompactResp) {
-	if _, ok := p.syncWorkers[msg.worker]; ok {
+	if assigned, ok := p.syncWorkers[msg.worker]; ok && assigned != nil && assigned.reqID == msg.reqID {
 		p.syncWorkers[msg.worker] = nil
+	}
+	if msg.owner != p.owner {
+		return
 	}
 	if msg.kind == syncKindCompactOnce {
 		p.compactOnceBusy = false
 	} else if msg.kind == syncKindCompactChanges {
 		delete(p.compactChangeBusy, msg.shard)
 	}
-	if msg.owner != p.owner {
-		return
-	}
 	if msg.err != nil {
 		p.safeLogWarning("cron compaction failed: %v", msg.err)
-		return
 	}
-	if msg.kind == syncKindCompactChanges {
-		if sh, ok := p.shards[msg.shard]; ok && sh.state == shardActive {
-			sh.lastCompactSeq = msg.appliedCursor
-		}
-	}
+	p.pumpCatchUp()
+	p.pumpCompaction()
 }
 
 // --- Worker Crash Recovery ---
@@ -1666,16 +1888,8 @@ func (p *Process) handleWorkerDown(msg gen.MessageDownPID) {
 		p.leaseWorkerPID = gen.PID{}
 		p.touchInFlight = false
 		p.acquireInFlight = false
-		if p.advanceInFlight {
-			for _, id := range p.advanceShards {
-				if sh, ok := p.shards[id]; ok && sh.lastSlot >= p.advanceSlot {
-					sh.dirtySlot = true
-				}
-			}
-			p.advanceInFlight = false
-			p.advanceShards = nil
-			p.advanceSlot = -1
-		}
+		p.advanceInFlight = false
+		p.releaseInFlight = false
 		if msg.Reason != gen.TerminateReasonShutdown && msg.Reason != gen.TerminateReasonNormal {
 			p.spawnLeaseWorker()
 			p.scheduleTouch(minDuration(time.Second, p.options.ReconcileInterval))
@@ -1723,29 +1937,30 @@ func (p *Process) handleWorkerDown(msg gen.MessageDownPID) {
 		if msg.Reason != gen.TerminateReasonShutdown && msg.Reason != gen.TerminateReasonNormal {
 			p.spawnSyncWorker()
 			p.pumpCatchUp()
+			p.pumpCompaction()
 		}
 		return
 	}
-	if count, ok := p.busyDispatch[pid]; ok {
-		delete(p.busyDispatch, pid)
-		p.inFlightItems -= count
-		if p.inFlightItems < 0 {
-			p.inFlightItems = 0
+	if _, known := p.dispatchWorkers[pid]; known {
+		delete(p.dispatchWorkers, pid)
+		if count, ok := p.busyDispatch[pid]; ok {
+			delete(p.busyDispatch, pid)
+			p.inFlightItems -= count
+			if p.inFlightItems < 0 {
+				p.inFlightItems = 0
+			}
+			p.stats.RemoteDispatchErrors += uint64(count)
 		}
-		p.stats.RemoteDispatchErrors += uint64(count)
+		for i, w := range p.idleDispatch {
+			if w == pid {
+				p.idleDispatch = append(p.idleDispatch[:i], p.idleDispatch[i+1:]...)
+				break
+			}
+		}
 		if msg.Reason != gen.TerminateReasonShutdown && msg.Reason != gen.TerminateReasonNormal {
 			p.spawnDispatchWorker()
 		}
 		return
-	}
-	for i, w := range p.idleDispatch {
-		if w == pid {
-			p.idleDispatch = append(p.idleDispatch[:i], p.idleDispatch[i+1:]...)
-			if msg.Reason != gen.TerminateReasonShutdown && msg.Reason != gen.TerminateReasonNormal {
-				p.spawnDispatchWorker()
-			}
-			return
-		}
 	}
 }
 
@@ -1838,7 +2053,9 @@ func (p *Process) snapshotStats() Stats {
 	st.SessionActive = p.sessionActive
 	st.DesiredShards = len(p.desired)
 	st.OwnedShards = len(p.shards)
-	st.PendingDispatches = p.dispatchQueue.Len()
+	if p.dispatchQueue != nil {
+		st.PendingDispatches = p.dispatchQueue.Len()
+	}
 	st.InFlightDispatches = p.inFlightItems
 	for _, sh := range p.shards {
 		if sh.state == shardActive {

@@ -109,9 +109,11 @@ func TestCronShardsAssignedToSingleNodeAndRebalance(t *testing.T) {
 func TestCronTriggersGlobalRoutedActorAcrossNodes(t *testing.T) {
 	cluster := mem.NewCluster()
 	const shardCount = 8
-	nowSlot := cronpkg.SlotOf(time.Now().UTC())
+	fixedNow := time.Date(2026, 12, 3, 10, 0, 15, 0, time.UTC)
+	fixedClock := func() time.Time { return fixedNow }
+	nowSlot := cronpkg.SlotOf(fixedNow)
 
-	store := cronpkg.NewMemoryStore()
+	store := cronpkg.NewMemoryStore().WithClock(fixedClock)
 	routeKey := gen.Atom("cron/test/global-receiver")
 	store.PutOnce(cronpkg.OnceJob{
 		ID:         "once-global-1",
@@ -125,15 +127,17 @@ func TestCronTriggersGlobalRoutedActorAcrossNodes(t *testing.T) {
 	var mu sync.Mutex
 	var received []cronpkg.MessageTrigger
 
-	startNode := func(name string, withReceiver bool) app.Node {
+	startNode := func(name string, withReceiver bool, withCron bool) app.Node {
 		name = uniqueNodeName(name)
 		opts := app.SimpleNodeOptions{
 			ActorRoutePersistence: sharedIntegrationRoutes,
 			NodeName:              name,
 			Cookie:                "cron-route-cookie",
 			Registrar:             mem.CreateWithCluster(cluster),
-			CronStore:             store,
-			CronSchedulerOptions: cronpkg.SchedulerOptions{
+		}
+		if withCron {
+			opts.CronStore = store
+			opts.CronSchedulerOptions = cronpkg.SchedulerOptions{
 				ShardCount:           shardCount,
 				SessionTTL:           5 * time.Second,
 				SessionRenewInterval: 200 * time.Millisecond,
@@ -141,7 +145,8 @@ func TestCronTriggersGlobalRoutedActorAcrossNodes(t *testing.T) {
 				ReconcileInterval:    100 * time.Millisecond,
 				SyncInterval:         200 * time.Millisecond,
 				InitDelay:            50 * time.Millisecond,
-			},
+				Clock:                fixedClock,
+			}
 		}
 		n, err := app.StartSimpleNode(opts)
 		if err != nil {
@@ -159,8 +164,9 @@ func TestCronTriggersGlobalRoutedActorAcrossNodes(t *testing.T) {
 		return n
 	}
 
-	n1 := startNode("cron-r1@127.0.0.1", true)
-	n2 := startNode("cron-r2@127.0.0.1", false)
+	// Receiver node runs with CronStore=nil so the scheduler on n2 MUST cross the node boundary to deliver.
+	n1 := startNode("cron-r1@127.0.0.1", true, false)
+	n2 := startNode("cron-r2@127.0.0.1", false, true)
 
 	waitUntil(t, 8*time.Second, func() bool {
 		mu.Lock()
@@ -173,8 +179,15 @@ func TestCronTriggersGlobalRoutedActorAcrossNodes(t *testing.T) {
 	if received[0].JobID != "once-global-1" || !received[0].Once || string(received[0].Payload) != "hello-global" {
 		t.Fatalf("unexpected routed trigger message: %+v", received[0])
 	}
-	_ = n1
-	_ = n2
+	if activeShards(t, n1) != 0 {
+		t.Fatalf("expected disabled cron node n1 to own 0 shards, got %d", activeShards(t, n1))
+	}
+	if cronInspectInt(t, n1, "pending_dispatches") != 0 {
+		t.Fatalf("expected disabled cron node n1 to report 0 pending dispatches")
+	}
+	if activeShards(t, n2) != shardCount {
+		t.Fatalf("expected scheduler node n2 to own all %d shards, got %d", shardCount, activeShards(t, n2))
+	}
 }
 
 func loadedJobs(t *testing.T, n app.Node) int {

@@ -320,6 +320,7 @@ const (
 )
 
 type msgSyncPollReq struct {
+	reqID     uint64
 	kind      syncKind
 	owner     string
 	parentCtx context.Context
@@ -331,6 +332,7 @@ type msgSyncPollReq struct {
 
 type msgSyncPollResp struct {
 	worker    gen.PID
+	reqID     uint64
 	kind      syncKind
 	owner     string
 	requested []uint32
@@ -347,6 +349,7 @@ type compiledJobChange struct {
 }
 
 type msgScanOnceReq struct {
+	reqID     uint64
 	taskID    uint64
 	roundID   uint64
 	owner     string
@@ -360,6 +363,7 @@ type msgScanOnceReq struct {
 
 type msgScanOnceResp struct {
 	worker     gen.PID
+	reqID      uint64
 	taskID     uint64
 	roundID    uint64
 	owner      string
@@ -370,6 +374,7 @@ type msgScanOnceResp struct {
 }
 
 type msgCompactReq struct {
+	reqID         uint64
 	kind          syncKind
 	owner         string
 	parentCtx     context.Context
@@ -381,6 +386,7 @@ type msgCompactReq struct {
 
 type msgCompactResp struct {
 	worker        gen.PID
+	reqID         uint64
 	kind          syncKind
 	owner         string
 	shard         uint32
@@ -416,6 +422,7 @@ func (w *syncWorker) handlePoll(req msgSyncPollReq) {
 	}
 	resp := msgSyncPollResp{
 		worker:    w.PID(),
+		reqID:     req.reqID,
 		kind:      req.kind,
 		owner:     req.owner,
 		requested: requested,
@@ -472,6 +479,7 @@ func (w *syncWorker) handlePoll(req msgSyncPollReq) {
 func (w *syncWorker) handleOnce(req msgScanOnceReq) {
 	resp := msgScanOnceResp{
 		worker:  w.PID(),
+		reqID:   req.reqID,
 		taskID:  req.taskID,
 		roundID: req.roundID,
 		owner:   req.owner,
@@ -503,6 +511,7 @@ func (w *syncWorker) handleOnce(req msgScanOnceReq) {
 func (w *syncWorker) handleCompact(req msgCompactReq) {
 	resp := msgCompactResp{
 		worker:        w.PID(),
+		reqID:         req.reqID,
 		kind:          req.kind,
 		owner:         req.owner,
 		shard:         req.shard,
@@ -534,17 +543,20 @@ type msgDispatchWorkerReady struct {
 }
 
 type msgDispatchBatchReq struct {
-	items    []DispatchItem
-	deadline time.Time
+	owner     string
+	parentCtx context.Context
+	items     []DispatchItem
+	deadline  time.Time
 }
 
 type msgDispatchBatchResp struct {
-	worker gen.PID
-	count  int
-	sent   int
-	failed int
-	once   int
-	err    error
+	worker   gen.PID
+	owner    string
+	count    int
+	sent     int
+	failed   int
+	onceSent int
+	err      error
 }
 
 type dispatchWorker struct {
@@ -564,32 +576,33 @@ func (w *dispatchWorker) HandleMessage(_ gen.PID, message any) error {
 	if !ok {
 		return nil
 	}
+	allOnce := len(req.items) > 0 && req.items[0].Once
 	resp := msgDispatchBatchResp{
 		worker: w.PID(),
+		owner:  req.owner,
 		count:  len(req.items),
-	}
-	for _, it := range req.items {
-		if it.Once {
-			resp.once++
-		}
 	}
 	defer func() {
 		if r := recover(); r != nil {
 			resp.err = fmt.Errorf("cron dispatch worker panic: %v", r)
 			resp.failed = reqCountRemaining(resp.count, resp.sent)
 		}
+		if allOnce {
+			resp.onceSent = resp.sent
+		}
 		_ = w.Send(w.parent, resp)
 	}()
 
+	parentCtx := nonNilCtx(req.parentCtx)
 	now := w.clock()
 	remaining := req.deadline.Sub(now)
 	var ctx context.Context
 	var cancel context.CancelFunc
 	if remaining <= 0 {
-		ctx, cancel = context.WithCancel(context.Background())
+		ctx, cancel = context.WithCancel(parentCtx)
 		cancel()
 	} else {
-		ctx, cancel = context.WithTimeout(context.Background(), remaining)
+		ctx, cancel = context.WithTimeout(parentCtx, remaining)
 		defer cancel()
 	}
 	resp.sent, resp.failed, resp.err = w.trigger.Fire(ctx, w, w.locator, req.items)

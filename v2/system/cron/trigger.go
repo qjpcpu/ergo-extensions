@@ -171,14 +171,34 @@ func (q *boundedDispatchQueue) Push(item DispatchItem, inFlight int) bool {
 	return true
 }
 
-// PopBatch pops up to maxItems items from the head of the queue.
+// Clear discards all queued items and clears references for GC.
+func (q *boundedDispatchQueue) Clear() {
+	for i := 0; i < q.count; i++ {
+		idx := (q.head + i) % q.cap
+		q.buf[idx] = DispatchItem{}
+	}
+	q.head = 0
+	q.count = 0
+}
+
+// PopBatch pops up to maxItems consecutive items with the same Once flag from the head of the queue,
+// keeping FIFO order while allowing exact per-kind success accounting.
 func (q *boundedDispatchQueue) PopBatch(maxItems int) []DispatchItem {
 	if q.count == 0 || maxItems <= 0 {
 		return nil
 	}
-	n := q.count
-	if n > maxItems {
-		n = maxItems
+	limit := q.count
+	if limit > maxItems {
+		limit = maxItems
+	}
+	kindOnce := q.buf[q.head].Once
+	n := 0
+	for n < limit {
+		idx := (q.head + n) % q.cap
+		if q.buf[idx].Once != kindOnce {
+			break
+		}
+		n++
 	}
 	out := make([]DispatchItem, n)
 	for i := 0; i < n; i++ {

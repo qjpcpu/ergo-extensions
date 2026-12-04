@@ -33,17 +33,16 @@ type shardRuntime struct {
 	state             shardState
 	loadID            uint64
 	lastSlot          int64 // Highest minute slot completely evaluated for this shard (-1 if none).
-	dirtySlot         bool
+	flushedSlot       int64 // Highest minute slot acknowledged by storage for this shard (-1 if none).
 	onceDoneSlot      int64 // Highest minute slot whose ScanDueOnce completed for this shard.
 	onceRequestedSlot int64 // Minute slot currently requested/completed for ScanDueOnce.
 
-	anchorCursor    string
-	syncCursor      string
-	lastCompactSeq  string
-	staging         map[string]compiledRecurring
-	entries         []recurringEntry
-	idToIdx         map[string]uint32
-	heap            []uint32 // Binary min-heap of indices into entries, ordered by entries[idx].nextSlot.
+	anchorCursor string
+	syncCursor   string
+	staging      map[string]compiledRecurring
+	entries      []recurringEntry
+	idToIdx      map[string]uint32
+	heap         []uint32 // Binary min-heap of indices into entries, ordered by entries[idx].nextSlot.
 }
 
 func newShardRuntime(id uint32, lastSlot int64) *shardRuntime {
@@ -51,6 +50,7 @@ func newShardRuntime(id uint32, lastSlot int64) *shardRuntime {
 		id:                id,
 		state:             shardPendingLoad,
 		lastSlot:          lastSlot,
+		flushedSlot:       lastSlot,
 		onceDoneSlot:      -1,
 		onceRequestedSlot: -1,
 	}
@@ -95,11 +95,11 @@ func (r *shardRuntime) deleteStaging(jobID string) {
 // activate builds the compact slice + min-heap from staging and transitions to shardActive.
 // startSlot is the earliest minute slot eligible to fire:
 // - if lastSlot < currentSlot, startSlot = currentSlot (covers cold start & mid-minute half-batch recovery);
-// - if lastSlot >= currentSlot, startSlot = currentSlot + 1.
+// - if lastSlot >= currentSlot, startSlot = lastSlot + 1 (respects persisted watermark even if ahead of local clock).
 func (r *shardRuntime) activate(currentSlot int64) {
 	startSlot := currentSlot
 	if r.lastSlot >= currentSlot {
-		startSlot = currentSlot + 1
+		startSlot = r.lastSlot + 1
 	}
 	afterSlot := startSlot - 1
 
@@ -137,8 +137,8 @@ func (r *shardRuntime) activate(currentSlot int64) {
 	}
 	r.state = shardActive
 	if r.lastSlot >= currentSlot {
-		r.onceDoneSlot = currentSlot
-		r.onceRequestedSlot = currentSlot
+		r.onceDoneSlot = r.lastSlot
+		r.onceRequestedSlot = r.lastSlot
 	}
 }
 
@@ -150,9 +150,13 @@ func (r *shardRuntime) jobCount() int {
 }
 
 // upsertActive inserts or updates a recurring job in an active shard.
-// Per design contract, mid-minute upserts take effect starting strictly from Next(now) (>= currentSlot + 1).
+// Per design contract, mid-minute upserts take effect starting strictly after max(SlotOf(now), lastSlot).
 func (r *shardRuntime) upsertActive(cj compiledRecurring, now time.Time) {
-	nextSlot, ok := cj.schedule.NextSlot(SlotOf(now))
+	afterSlot := SlotOf(now)
+	if r.lastSlot > afterSlot {
+		afterSlot = r.lastSlot
+	}
+	nextSlot, ok := cj.schedule.NextSlot(afterSlot)
 	if idx, exists := r.idToIdx[cj.job.ID]; exists {
 		e := &r.entries[idx]
 		e.target = cj.job.Target
@@ -296,8 +300,11 @@ func (r *shardRuntime) tryCompleteSlot(slot int64) bool {
 		return false
 	}
 	r.lastSlot = slot
-	r.dirtySlot = true
 	return true
+}
+
+func (r *shardRuntime) hasUnflushedSlot() bool {
+	return r.lastSlot >= 0 && r.lastSlot > r.flushedSlot
 }
 
 func (r *shardRuntime) heapPush(idx uint32) {
