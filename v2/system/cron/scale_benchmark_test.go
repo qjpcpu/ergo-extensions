@@ -149,7 +149,7 @@ func TestSteadyStateStorageIOAndGoroutineStability(t *testing.T) {
 	)
 	clk := newTestClock(time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC))
 	slot0 := SlotOf(clk.Now())
-	store := NewMemoryStore().WithClock(clk.Now)
+	store := NewMemoryStore()
 
 	for i := 0; i < recurringJobs; i++ {
 		id := fmt.Sprintf("rec-%05d", i)
@@ -190,20 +190,17 @@ func TestSteadyStateStorageIOAndGoroutineStability(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	schedPID, err := node.Spawn(Factory(store, nil, SchedulerOptions{
-		ShardCount:           shardCount,
-		ScanPageSize:         2000,
-		ScanShardBatchSize:   64,
-		ScanMaxPagesPerSec:   1000,
-		SessionTTL:           10 * time.Minute,
-		SessionRenewInterval: 20 * time.Second,
-		LeaseSafetyMargin:    5 * time.Second,
-		ReconcileInterval:    50 * time.Millisecond,
-		SyncInterval:         5 * time.Second,
-		SlotFlushInterval:    50 * time.Millisecond,
-		InitDelay:            10 * time.Millisecond,
-		CleanupInterval:      -1,
-		Clock:                clk.Now,
+	schedPID, err := node.Spawn(Factory(store, testBook(node.Name()), SchedulerOptions{
+		ShardCount:         shardCount,
+		ScanPageSize:       2000,
+		ScanShardBatchSize: 64,
+		ScanMaxPagesPerSec: 1000,
+		RetryInterval:      50 * time.Millisecond,
+		SyncInterval:       5 * time.Second,
+		SlotFlushInterval:  50 * time.Millisecond,
+		InitDelay:          10 * time.Millisecond,
+		CleanupInterval:    -1,
+		Clock:              clk.Now,
 	}), gen.ProcessOptions{})
 	if err != nil {
 		t.Fatal(err)
@@ -219,9 +216,9 @@ func TestSteadyStateStorageIOAndGoroutineStability(t *testing.T) {
 	}, "cold load of 10k recurring jobs and slot0 dispatch")
 
 	// Snapshot storage counters after cold load.
-	scanAfterCold := store.Metrics.ScanRecurringCalls.Load()
-	acqAfterCold := store.Metrics.AcquireShardsCalls.Load()
-	onceCallsBefore := store.Metrics.ScanDueOnceCalls.Load()
+	scanAfterCold := store.Metrics.RecurringCalls.Load()
+	loadsAfterCold := store.Metrics.LoadWatermarksCalls.Load()
+	onceCallsBefore := store.Metrics.OnceCalls.Load()
 
 	// Fire 3 consecutive steady-state minutes (30,000 recurring triggers + 50 one-shot triggers)!
 	for m := int64(1); m <= 3; m++ {
@@ -236,18 +233,18 @@ func TestSteadyStateStorageIOAndGoroutineStability(t *testing.T) {
 	}
 
 	// Verify steady-state storage I/O invariants:
-	// 1. ZERO ScanRecurring calls during steady-state firing of 30,000 triggers!
-	if got := store.Metrics.ScanRecurringCalls.Load() - scanAfterCold; got != 0 {
-		t.Fatalf("expected 0 ScanRecurring calls in steady state, got %d", got)
+	// 1. ZERO Recurring calls during steady-state firing of 30,000 triggers!
+	if got := store.Metrics.RecurringCalls.Load() - scanAfterCold; got != 0 {
+		t.Fatalf("expected 0 Recurring calls in steady state, got %d", got)
 	}
-	// 2. ZERO AcquireShards calls in steady state!
-	if got := store.Metrics.AcquireShardsCalls.Load() - acqAfterCold; got != 0 {
-		t.Fatalf("expected 0 AcquireShards calls in steady state, got %d", got)
+	// 2. ZERO watermark loads in steady state!
+	if got := store.Metrics.LoadWatermarksCalls.Load() - loadsAfterCold; got != 0 {
+		t.Fatalf("expected 0 watermark loads in steady state, got %d", got)
 	}
-	// 3. Exactly 3 ScanDueOnce calls (1 per minute, never touching the 20,000 future one-shot jobs)!
-	onceCallsDelta := store.Metrics.ScanDueOnceCalls.Load() - onceCallsBefore
+	// 3. Exactly 3 Once calls (1 per minute, never touching the 20,000 future one-shot jobs)!
+	onceCallsDelta := store.Metrics.OnceCalls.Load() - onceCallsBefore
 	if onceCallsDelta != 3 {
-		t.Fatalf("expected 3 ScanDueOnce calls across 3 minutes (1/min), got %d", onceCallsDelta)
+		t.Fatalf("expected 3 Once calls across 3 minutes (1/min), got %d", onceCallsDelta)
 	}
 	// 4. All 20,000 future one-shot jobs remain untouched in store (0 resident memory for them).
 	st := getStats(t, node, schedPID)
@@ -255,11 +252,10 @@ func TestSteadyStateStorageIOAndGoroutineStability(t *testing.T) {
 		t.Fatalf("expected only %d recurring jobs in RAM, got %d", recurringJobs, st.LoadedRecurringJobs)
 	}
 
-	t.Logf("Steady-state 30k recurring + 50 once triggers (20k future once untouched): coldScans=%d, steadyScans=0, steadyOnceCalls=%d, advanceCalls=%d, touchCalls=%d, goroutines=%d (base=%d)",
+	t.Logf("Steady-state 30k recurring + 50 once triggers (20k future once untouched): coldScans=%d, steadyScans=0, steadyOnceCalls=%d, watermarkSaves=%d, goroutines=%d (base=%d)",
 		scanAfterCold,
 		onceCallsDelta,
-		store.Metrics.AdvanceSlotsCalls.Load(),
-		store.Metrics.TouchSessionCalls.Load(),
+		store.Metrics.SaveWatermarksCalls.Load(),
 		runtime.NumGoroutine(),
 		baseGoroutines,
 	)

@@ -34,9 +34,12 @@ type shardRuntime struct {
 	loadID            uint64
 	lastSlot          int64 // Highest minute slot completely evaluated for this shard (-1 if none).
 	flushedSlot       int64 // Highest minute slot acknowledged by storage for this shard (-1 if none).
-	onceDoneSlot      int64 // Highest minute slot whose ScanDueOnce completed for this shard.
-	onceRequestedSlot int64 // Minute slot currently requested/completed for ScanDueOnce.
+	onceDoneSlot      int64 // Latest minute with a completed one-shot scan.
+	onceRequestedSlot int64 // Latest minute requested for a one-shot scan.
 
+	firstSlot    int64 // lower bound for a planned handoff before initial load completes
+	handoff      bool
+	retryAt      time.Time
 	anchorCursor string
 	syncCursor   string
 	staging      map[string]compiledRecurring
@@ -57,6 +60,7 @@ func newShardRuntime(id uint32, lastSlot int64) *shardRuntime {
 }
 
 func (r *shardRuntime) beginScan(loadID uint64) {
+	r.retryAt = time.Time{}
 	r.state = shardScanning
 	r.loadID = loadID
 	r.anchorCursor = ""
@@ -92,15 +96,37 @@ func (r *shardRuntime) deleteStaging(jobID string) {
 	delete(r.staging, jobID)
 }
 
-// activate builds the compact slice + min-heap from staging and transitions to shardActive.
-// startSlot is the earliest minute slot eligible to fire:
-// - if lastSlot < currentSlot, startSlot = currentSlot (covers cold start & mid-minute half-batch recovery);
-// - if lastSlot >= currentSlot, startSlot = lastSlot + 1 (respects persisted watermark even if ahead of local clock).
-func (r *shardRuntime) activate(currentSlot int64) {
-	startSlot := currentSlot
-	if r.lastSlot >= currentSlot {
-		startSlot = r.lastSlot + 1
+func (r *shardRuntime) restore(w Watermark) {
+	r.flushedSlot = max(r.flushedSlot, w.slot())
+	if w.slot() < r.lastSlot {
+		return
 	}
+	r.lastSlot = w.slot()
+	r.handoff = w.handoff()
+	if r.handoff {
+		r.firstSlot = r.lastSlot + 1
+	}
+}
+
+func (r *shardRuntime) workSlot(current int64) int64 {
+	if r.handoff {
+		return r.lastSlot + 1
+	}
+	return current
+}
+
+// activate builds the compact slice + min-heap from staging and transitions to shardActive.
+// Only a planned transfer resumes the previous owner's incomplete minutes.
+// Ordinary startup skips time spent offline.
+func (r *shardRuntime) activate(currentSlot int64) {
+	if r.lastSlot >= currentSlot {
+		r.handoff = false
+	} else if !r.handoff && r.firstSlot > 0 && r.firstSlot < currentSlot {
+		// Loading can span a minute boundary. Cover the time assigned to us.
+		r.lastSlot = max(r.lastSlot, r.firstSlot-1)
+		r.handoff = true
+	}
+	startSlot := max(r.workSlot(currentSlot), r.lastSlot+1)
 	afterSlot := startSlot - 1
 
 	n := len(r.staging)

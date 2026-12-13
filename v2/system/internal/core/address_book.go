@@ -94,7 +94,7 @@ func (book *AddressBook) SetAvailableNodes(nodes *NodeList) error {
 
 	for node := range book.nodes {
 		if _, ok := next[node]; !ok {
-			book.ring.Remove(string(node))
+			book.ring.Remove(Member(node).String())
 		}
 	}
 	for node := range next {
@@ -120,7 +120,7 @@ func (book *AddressBook) PickNode(key gen.Atom) gen.Atom {
 	if member == nil {
 		return ""
 	}
-	return gen.Atom(member.String())
+	return gen.Atom(member.(Member))
 }
 
 // PickCoordinatorNode maps a coordination key to its owner. It intentionally
@@ -179,8 +179,10 @@ func (hasher) Sum64(data []byte) uint64 {
 
 type Member string
 
+// The ring appends a decimal replica number to this string. Separate it
+// from any trailing digits of the node name.
 func (m Member) String() string {
-	return string(m)
+	return string(m) + ":"
 }
 
 func makeRing(members ...consistent.Member) *consistent.Consistent {

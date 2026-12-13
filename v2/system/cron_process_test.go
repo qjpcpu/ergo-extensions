@@ -3,6 +3,7 @@ package system_test
 import (
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -18,16 +19,19 @@ type cronRouteReceiver struct {
 	act.Actor
 	mu   *sync.Mutex
 	msgs *[]cronpkg.MessageTrigger
+	from *gen.Atom
 }
 
 func (r *cronRouteReceiver) HandleMessage(from gen.PID, message any) error {
 	switch msg := message.(type) {
 	case cronpkg.MessageTrigger:
 		r.mu.Lock()
+		*r.from = from.Node
 		*r.msgs = append(*r.msgs, msg)
 		r.mu.Unlock()
 	case cronpkg.MessageTriggerBatch:
 		r.mu.Lock()
+		*r.from = from.Node
 		*r.msgs = append(*r.msgs, msg.Jobs...)
 		r.mu.Unlock()
 	}
@@ -65,13 +69,10 @@ func TestCronShardsAssignedToSingleNodeAndRebalance(t *testing.T) {
 			Registrar:             mem.CreateWithCluster(cluster),
 			CronStore:             store,
 			CronSchedulerOptions: cronpkg.SchedulerOptions{
-				ShardCount:           shardCount,
-				SessionTTL:           5 * time.Second,
-				SessionRenewInterval: 200 * time.Millisecond,
-				LeaseSafetyMargin:    500 * time.Millisecond,
-				ReconcileInterval:    100 * time.Millisecond,
-				SyncInterval:         200 * time.Millisecond,
-				InitDelay:            50 * time.Millisecond,
+				ShardCount:    shardCount,
+				RetryInterval: 100 * time.Millisecond,
+				SyncInterval:  200 * time.Millisecond,
+				InitDelay:     50 * time.Millisecond,
 			},
 		})
 		if err != nil {
@@ -97,7 +98,7 @@ func TestCronShardsAssignedToSingleNodeAndRebalance(t *testing.T) {
 		return totalJobs == 2 && totalShards == shardCount && activeShards(t, n3) > 0
 	})
 
-	// Graceful stop of n2 releases its session immediately so n1 + n3 take over all shards promptly.
+	// Graceful stop of n2 updates the membership view so n1 + n3 take over all shards promptly.
 	n2.Stop()
 	waitUntil(t, 8*time.Second, func() bool {
 		totalJobs := loadedJobs(t, n1) + loadedJobs(t, n3)
@@ -108,45 +109,42 @@ func TestCronShardsAssignedToSingleNodeAndRebalance(t *testing.T) {
 
 func TestCronTriggersGlobalRoutedActorAcrossNodes(t *testing.T) {
 	cluster := mem.NewCluster()
-	const shardCount = 8
-	fixedNow := time.Date(2026, 12, 3, 10, 0, 15, 0, time.UTC)
-	fixedClock := func() time.Time { return fixedNow }
+	const shardCount = 32
+	fixedNow := time.Date(2026, 12, 3, 10, 0, 59, 900000000, time.UTC)
+	var tick, takeOver atomic.Bool
+	fixedClock := func() time.Time {
+		if tick.Load() {
+			return fixedNow.Add(time.Second)
+		}
+		return fixedNow
+	}
 	nowSlot := cronpkg.SlotOf(fixedNow)
 
-	store := cronpkg.NewMemoryStore().WithClock(fixedClock)
+	store := cronpkg.NewMemoryStore()
 	routeKey := gen.Atom("cron/test/global-receiver")
-	store.PutOnce(cronpkg.OnceJob{
-		ID:         "once-global-1",
-		Shard:      cronpkg.ShardFor("once-global-1", shardCount),
-		Slot:       nowSlot,
-		TargetKind: cronpkg.TargetActorRoute,
-		Target:     routeKey,
-		Payload:    []byte("hello-global"),
-	})
-
+	var sentBy gen.Atom
 	var mu sync.Mutex
 	var received []cronpkg.MessageTrigger
 
-	startNode := func(name string, withReceiver bool, withCron bool) app.Node {
+	startNode := func(name string, withReceiver bool) app.Node {
 		name = uniqueNodeName(name)
 		opts := app.SimpleNodeOptions{
 			ActorRoutePersistence: sharedIntegrationRoutes,
 			NodeName:              name,
 			Cookie:                "cron-route-cookie",
 			Registrar:             mem.CreateWithCluster(cluster),
-		}
-		if withCron {
-			opts.CronStore = store
-			opts.CronSchedulerOptions = cronpkg.SchedulerOptions{
-				ShardCount:           shardCount,
-				SessionTTL:           5 * time.Second,
-				SessionRenewInterval: 200 * time.Millisecond,
-				LeaseSafetyMargin:    500 * time.Millisecond,
-				ReconcileInterval:    100 * time.Millisecond,
-				SyncInterval:         200 * time.Millisecond,
-				InitDelay:            50 * time.Millisecond,
-				Clock:                fixedClock,
-			}
+			CronStore:             store,
+			CronSchedulerOptions: cronpkg.SchedulerOptions{
+				ShardCount:   shardCount,
+				SyncInterval: 200 * time.Millisecond,
+				InitDelay:    50 * time.Millisecond,
+				Clock: func() time.Time {
+					if withReceiver && takeOver.Load() {
+						return fixedNow.Add(121 * time.Second)
+					}
+					return fixedClock()
+				},
+			},
 		}
 		n, err := app.StartSimpleNode(opts)
 		if err != nil {
@@ -156,7 +154,7 @@ func TestCronTriggersGlobalRoutedActorAcrossNodes(t *testing.T) {
 		if withReceiver {
 			routes := n.ActorRoutes()
 			if _, err := n.Spawn(func() gen.ProcessBehavior {
-				return routes.WithActorRoute(routeKey, &cronRouteReceiver{mu: &mu, msgs: &received})
+				return routes.WithActorRoute(routeKey, &cronRouteReceiver{mu: &mu, msgs: &received, from: &sentBy})
 			}, gen.ProcessOptions{}); err != nil {
 				t.Fatalf("spawn global receiver: %v", err)
 			}
@@ -164,10 +162,30 @@ func TestCronTriggersGlobalRoutedActorAcrossNodes(t *testing.T) {
 		return n
 	}
 
-	// Receiver node runs with CronStore=nil so the scheduler on n2 MUST cross the node boundary to deliver.
-	n1 := startNode("cron-r1@127.0.0.1", true, false)
-	n2 := startNode("cron-r2@127.0.0.1", false, true)
-
+	n1 := startNode("cron-r1@127.0.0.1", true)
+	n2 := startNode("cron-r2@127.0.0.1", false)
+	var id string
+	var shard uint32
+	waitUntil(t, 8*time.Second, func() bool {
+		if n1.Topology().GetAvailableNodes().Len() != 2 || n2.Topology().GetAvailableNodes().Len() != 2 {
+			return false
+		}
+		a, b := activeShards(t, n1), activeShards(t, n2)
+		if a == 0 || b == 0 || a+b != shardCount {
+			return false
+		}
+		for i := 0; i < 200; i++ {
+			id = "once-global-" + strconv.Itoa(i)
+			shard = cronpkg.ShardFor(id, shardCount)
+			tok := gen.Atom("extensions_cron_owner:cron-shard:" + strconv.Itoa(int(shard)))
+			if n1.Topology().PickNode(tok) == n2.Name() && n2.Topology().PickNode(tok) == n2.Name() {
+				return true
+			}
+		}
+		return false
+	})
+	store.PutOnce(cronpkg.OnceJob{ID: id, Shard: shard, Slot: nowSlot + 1, TargetKind: cronpkg.TargetActorRoute, Target: routeKey, Payload: []byte("hello-global")})
+	tick.Store(true)
 	waitUntil(t, 8*time.Second, func() bool {
 		mu.Lock()
 		defer mu.Unlock()
@@ -175,19 +193,31 @@ func TestCronTriggersGlobalRoutedActorAcrossNodes(t *testing.T) {
 	})
 
 	mu.Lock()
-	defer mu.Unlock()
-	if received[0].JobID != "once-global-1" || !received[0].Once || string(received[0].Payload) != "hello-global" {
-		t.Fatalf("unexpected routed trigger message: %+v", received[0])
+	first, sender := received[0], sentBy
+	mu.Unlock()
+	if first.JobID != id || !first.Once || string(first.Payload) != "hello-global" || sender != n2.Name() {
+		t.Fatalf("unexpected routed trigger %+v from %s", first, sender)
 	}
-	if activeShards(t, n1) != 0 {
-		t.Fatalf("expected disabled cron node n1 to own 0 shards, got %d", activeShards(t, n1))
-	}
-	if cronInspectInt(t, n1, "pending_dispatches") != 0 {
-		t.Fatalf("expected disabled cron node n1 to report 0 pending dispatches")
-	}
-	if activeShards(t, n2) != shardCount {
-		t.Fatalf("expected scheduler node n2 to own all %d shards, got %d", shardCount, activeShards(t, n2))
-	}
+
+	// Node 2 drains at 10:01. By the time node 1 observes the removal it
+	// is 10:03, so the missed 10:02 occurrence requires planned replay.
+	missed := nowSlot + 2
+	store.PutOnce(cronpkg.OnceJob{ID: id, Shard: shard, Slot: missed, TargetKind: cronpkg.TargetActorRoute, Target: routeKey})
+	takeOver.Store(true)
+	n2.Stop()
+	waitUntil(t, 8*time.Second, func() bool {
+		if activeShards(t, n1) != shardCount {
+			return false
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		for _, job := range received {
+			if job.JobID == id && job.ScheduledAt.Equal(cronpkg.SlotTime(missed)) {
+				return true
+			}
+		}
+		return false
+	})
 }
 
 func loadedJobs(t *testing.T, n app.Node) int {

@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -12,484 +11,68 @@ import (
 
 	"ergo.services/ergo/gen"
 	"ergo.services/ergo/testing/unit"
+	"github.com/qjpcpu/ergo-extensions/v2/system/internal/core"
 )
 
-// [P1 #1] Retry shard releases until the store confirms handoff, preserving exact watermarks.
-func TestPendingReleaseRetriedUntilStoreConfirmsHandoff(t *testing.T) {
+func TestShutdownFlushesUnacknowledgedInFlightSave(t *testing.T) {
 	clk := newTestClock(time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC))
 	slot0 := SlotOf(clk.Now())
-	base := NewMemoryStore().WithClock(clk.Now)
-
-	var remainingFails atomic.Int32
-	remainingFails.Store(3)
-	var releaseAttempts atomic.Int32
-	store := &hookStore{
-		MemoryStore: base,
-		onRelease: func(ctx context.Context, owner string, shards []uint32, slot int64) error {
-			releaseAttempts.Add(1)
-			if remainingFails.Add(-1) >= 0 {
-				return errors.New("transient release failure")
-			}
-			return base.ReleaseShards(ctx, owner, shards, slot)
-		},
-	}
-
-	n1 := startTestNode(t, "rel-retry-1@localhost")
-	sched1, err := n1.Spawn(Factory(store, nil, SchedulerOptions{
-		ShardCount:           8,
-		SessionTTL:           10 * time.Minute,
-		SessionRenewInterval: 60 * time.Millisecond,
-		LeaseSafetyMargin:    5 * time.Second,
-		ReconcileInterval:    40 * time.Millisecond,
-		SyncInterval:         5 * time.Second,
-		SlotFlushInterval:    40 * time.Millisecond,
-		InitDelay:            10 * time.Millisecond,
-		CleanupInterval:      -1,
-		Clock:                clk.Now,
-	}), gen.ProcessOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	waitCond(t, 3*time.Second, func() bool {
-		return getStats(t, n1, sched1).ActiveShards == 8
-	}, "n1 owns all 8 shards")
-
-	// Start node 2: n1 must release a subset of shards, retrying past 3 transient failures so n2 acquires them!
-	n2 := startTestNode(t, "rel-retry-2@localhost")
-	sched2, err := n2.Spawn(Factory(base, nil, SchedulerOptions{
-		ShardCount:           8,
-		SessionTTL:           10 * time.Minute,
-		SessionRenewInterval: 60 * time.Millisecond,
-		LeaseSafetyMargin:    5 * time.Second,
-		ReconcileInterval:    40 * time.Millisecond,
-		SyncInterval:         5 * time.Second,
-		SlotFlushInterval:    40 * time.Millisecond,
-		InitDelay:            10 * time.Millisecond,
-		CleanupInterval:      -1,
-		Clock:                clk.Now,
-	}), gen.ProcessOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	waitCond(t, 5*time.Second, func() bool {
-		s1 := getStats(t, n1, sched1)
-		s2 := getStats(t, n2, sched2)
-		return s1.ActiveShards > 0 && s2.ActiveShards > 0 && s1.ActiveShards+s2.ActiveShards == 8
-	}, "n1 retried ReleaseShards past transient failures and n2 acquired handed-off shards")
-
-	if releaseAttempts.Load() < 4 {
-		t.Fatalf("expected >= 4 ReleaseShards attempts (3 fails + >=1 success), got %d", releaseAttempts.Load())
-	}
-	for s := uint32(0); s < 8; s++ {
-		if _, persisted := base.ShardStateSnapshot(s); persisted != slot0 {
-			t.Fatalf("shard %d expected preserved last_slot=%d, got %d", s, slot0, persisted)
-		}
-	}
-}
-
-// [P1 #2] Stop dispatching queued work when session is lost and cancel in-flight dispatch contexts.
-func TestSessionLossDiscardsQueuedDispatchesAndCancelsInFlightContext(t *testing.T) {
-	clk := newTestClock(time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC))
-	slot0 := SlotOf(clk.Now())
-	base := NewMemoryStore().WithClock(clk.Now)
-
-	// Put 120 one-shot routed jobs (> workerBatchLimit=64) so batch 1 (64) is in-flight and batch 2 (56) sits queued!
-	for i := 0; i < 120; i++ {
-		base.PutOnce(OnceJob{
-			ID:         fmt.Sprintf("once-q-%03d", i),
-			Shard:      0,
-			Slot:       slot0,
-			TargetKind: TargetActorRoute,
-			Target:     gen.Atom(fmt.Sprintf("route/target-%03d", i)),
-		})
-	}
-
-	batch1InFlight := make(chan struct{})
-	inFlightCanceled := make(chan struct{})
-	var locateCalls atomic.Int32
-	var postLossDispatches atomic.Int32
-	var sessionLostFlag atomic.Bool
-
-	loc := blockingLocator{
-		locate: func(ctx context.Context, key gen.Atom) (gen.PID, bool, error) {
-			n := locateCalls.Add(1)
-			if sessionLostFlag.Load() {
-				postLossDispatches.Add(1)
-			}
-			if n == 1 {
-				close(batch1InFlight)
-				<-ctx.Done()
-				close(inFlightCanceled)
-				return gen.PID{}, false, ctx.Err()
-			}
-			return gen.PID{}, false, ctx.Err()
-		},
-	}
-
-	// Block reopen after session loss so only the lost session's queue could ever be pumped.
-	var blockReopen atomic.Bool
-	store := &hookStore{
-		MemoryStore: base,
-		onTouch: func(ctx context.Context, owner string, ttl time.Duration, create bool) (TouchSessionResult, error) {
-			if create && blockReopen.Load() {
-				return TouchSessionResult{}, errors.New("blocked reopen")
-			}
-			return base.TouchSession(ctx, owner, ttl, create)
-		},
-	}
-
-	node := startTestNode(t, "sess-loss-q@localhost")
-	schedPID, err := node.Spawn(Factory(store, loc, SchedulerOptions{
-		ShardCount:           1,
-		DispatchWorkers:      1, // 1 worker -> batch 1 in-flight, batch 2 queued
-		DispatchTimeout:      30 * time.Second,
-		SessionTTL:           10 * time.Minute,
-		SessionRenewInterval: 50 * time.Millisecond,
-		LeaseSafetyMargin:    5 * time.Second,
-		ReconcileInterval:    50 * time.Millisecond,
-		SyncInterval:         5 * time.Second,
-		SlotFlushInterval:    50 * time.Millisecond,
-		InitDelay:            10 * time.Millisecond,
-		CleanupInterval:      -1,
-		Clock:                clk.Now,
-	}), gen.ProcessOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	select {
-	case <-batch1InFlight:
-	case <-time.After(3 * time.Second):
-		t.Fatal("timed out waiting for batch 1 to enter Locate")
-	}
-
-	// Verify batch 2 is queued before session loss.
-	waitCond(t, 2*time.Second, func() bool {
-		return getStats(t, node, schedPID).PendingDispatches > 0
-	}, "batch 2 queued before session loss")
-
-	// Force session loss via CloseSession (next touch returns ErrSessionLost).
-	owner := getStats(t, node, schedPID).Owner
-	blockReopen.Store(true)
-	sessionLostFlag.Store(true)
-	_ = base.CloseSession(context.Background(), owner)
-
-	// 1. In-flight Locate context MUST be canceled promptly (well before 30s DispatchTimeout!).
-	select {
-	case <-inFlightCanceled:
-	case <-time.After(2 * time.Second):
-		t.Fatal("in-flight Locate context was NOT canceled on session loss")
-	}
-
-	// 2. Queued batch 2 MUST be discarded and NEVER dispatched after session loss.
-	waitCond(t, 2*time.Second, func() bool {
-		st := getStats(t, node, schedPID)
-		return st.SessionLosses >= 1 && st.PendingDispatches == 0 && st.InFlightDispatches == 0
-	}, "pending queue discarded and in-flight drained on session loss")
-	time.Sleep(100 * time.Millisecond)
-
-	if got := postLossDispatches.Load(); got != 0 {
-		t.Fatalf("queued items from lost session were dispatched after session loss: %d calls", got)
-	}
-}
-
-// [P1 #3] Bind recovered one-shot scans to the new session context within the same minute.
-func TestSameMinuteSessionLossRecoveryStillScansOnceJobs(t *testing.T) {
-	clk := newTestClock(time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC))
-	slot0 := SlotOf(clk.Now())
-	base := NewMemoryStore().WithClock(clk.Now)
-
-	// Fail the first ScanDueOnce (in session 1) and simultaneously lose session 1, then allow session 2
-	// to recover within the SAME minute (slot0) and verify ScanDueOnce succeeds with a live context!
-	base.PutOnce(OnceJob{ID: "once-recover-same-min", Shard: 0, Slot: slot0, Target: "receiver"})
-
-	var onceAttempts atomic.Int32
-	var ownerMu sync.Mutex
-	var firstOwner string
-	store := &hookStore{
-		MemoryStore: base,
-		onTouch: func(ctx context.Context, owner string, ttl time.Duration, create bool) (TouchSessionResult, error) {
-			if create {
-				ownerMu.Lock()
-				if firstOwner == "" {
-					firstOwner = owner
-				}
-				ownerMu.Unlock()
-			}
-			return base.TouchSession(ctx, owner, ttl, create)
-		},
-		onScanOnce: func(ctx context.Context, req ScanDueOnceRequest) (ScanDueOnceResult, error) {
-			n := onceAttempts.Add(1)
-			if n == 1 {
-				// Force session 1 loss before slot0 completes!
-				ownerMu.Lock()
-				fo := firstOwner
-				ownerMu.Unlock()
-				_ = base.CloseSession(context.Background(), fo)
-				return ScanDueOnceResult{}, errors.New("transient error before session loss")
-			}
-			// In recovered session 2, ctx MUST NOT be canceled!
-			if err := ctx.Err(); err != nil {
-				return ScanDueOnceResult{}, fmt.Errorf("recovered ScanDueOnce received canceled ctx: %w", err)
-			}
-			return base.ScanDueOnce(ctx, req)
-		},
-	}
-
-	node := startTestNode(t, "once-same-min@localhost")
-	var mu sync.Mutex
-	var msgs []MessageTrigger
-	if _, err := node.SpawnRegister("receiver", func() gen.ProcessBehavior {
-		return &captureReceiver{mu: &mu, msgs: &msgs}
-	}, gen.ProcessOptions{}); err != nil {
-		t.Fatal(err)
-	}
-
-	schedPID, err := node.Spawn(Factory(store, nil, SchedulerOptions{
-		ShardCount:           1,
-		SessionTTL:           10 * time.Minute,
-		SessionRenewInterval: 50 * time.Millisecond,
-		LeaseSafetyMargin:    5 * time.Second,
-		ReconcileInterval:    50 * time.Millisecond,
-		SyncInterval:         5 * time.Second,
-		SlotFlushInterval:    50 * time.Millisecond,
-		InitDelay:            10 * time.Millisecond,
-		CleanupInterval:      -1,
-		Clock:                clk.Now,
-	}), gen.ProcessOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	waitCond(t, 4*time.Second, func() bool {
-		st := getStats(t, node, schedPID)
-		mu.Lock()
-		n := len(msgs)
-		mu.Unlock()
-		return st.SessionLosses >= 1 && n == 1 && msgs[0].JobID == "once-recover-same-min"
-	}, "recovered session scanned and delivered once-recover-same-min within same minute")
-}
-
-// [P1 #4] Honor ErrSessionLost returned by AdvanceSlots and ReleaseShards.
-func TestAdvanceSlotsAndReleaseShardsHonorErrSessionLost(t *testing.T) {
-	clk := newTestClock(time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC))
-	slot0 := SlotOf(clk.Now())
-	uNode := unit.StartNode(t, "err-lost@localhost", gen.NodeOptions{})
-	pSubj, err := uNode.Spawn(Factory(NewMemoryStore().WithClock(clk.Now), nil, SchedulerOptions{
-		ShardCount: 2,
-		InitDelay:  time.Hour,
-		Clock:      clk.Now,
-	}), gen.ProcessOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	p := pSubj.Behavior().(*Process)
-
-	// Case 1: handleAdvanceResp receives ErrSessionLost.
-	p.newSessionIdentity()
-	p.resetOnceRound()
-	owner1 := p.owner
-	p.sessionActive = true
-	p.sessionDeadline = clk.Now().Add(time.Minute)
-	p.shards[0] = newShardRuntime(0, slot0-1)
-	p.advanceInFlight = true
-	p.handleAdvanceResp(msgLeaseAdvanceResp{
-		owner:  owner1,
-		shards: []uint32{0},
-		slot:   slot0,
-		err:    ErrSessionLost,
-	})
-	if p.sessionActive || p.owner == owner1 || len(p.shards) != 0 || p.stats.SessionLosses != 1 {
-		t.Fatalf("AdvanceSlots ErrSessionLost did not trigger session loss: active=%v ownerSame=%v shards=%d losses=%d",
-			p.sessionActive, p.owner == owner1, len(p.shards), p.stats.SessionLosses)
-	}
-
-	// Case 2: handleReleaseResp receives ErrSessionLost.
-	owner2 := p.owner
-	p.sessionActive = true
-	p.sessionDeadline = clk.Now().Add(time.Minute)
-	p.shards[1] = newShardRuntime(1, slot0-1)
-	p.pendingReleases[0] = slot0
-	p.releaseInFlight = true
-	p.handleReleaseResp(msgLeaseReleaseResp{
-		owner:  owner2,
-		shards: []uint32{0},
-		slot:   slot0,
-		err:    ErrSessionLost,
-	})
-	if p.sessionActive || p.owner == owner2 || len(p.shards) != 0 || len(p.pendingReleases) != 0 || p.stats.SessionLosses != 2 {
-		t.Fatalf("ReleaseShards ErrSessionLost did not trigger session loss: active=%v ownerSame=%v shards=%d pending=%d losses=%d",
-			p.sessionActive, p.owner == owner2, len(p.shards), len(p.pendingReleases), p.stats.SessionLosses)
-	}
-}
-
-// [P1 #5] Do not extend a lease when TouchSession returns non-positive or exhausted ValidFor.
-func TestTouchSessionNonPositiveValidForDoesNotExtendLease(t *testing.T) {
-	clk := newTestClock(time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC))
-	uNode := unit.StartNode(t, "validfor-zero@localhost", gen.NodeOptions{})
-	pSubj, err := uNode.Spawn(Factory(NewMemoryStore().WithClock(clk.Now), nil, SchedulerOptions{
-		ShardCount:        1,
-		SessionTTL:        60 * time.Second,
-		LeaseSafetyMargin: 5 * time.Second,
-		InitDelay:         time.Hour,
-		Clock:             clk.Now,
-	}), gen.ProcessOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	p := pSubj.Behavior().(*Process)
-	p.newSessionIdentity()
-	p.resetOnceRound()
-	owner1 := p.owner
-	p.sessionActive = true
-	p.sessionDeadline = clk.Now().Add(30 * time.Second)
-	p.shards[0] = newShardRuntime(0, -1)
-
-	// Store returns ValidFor=0 on renew -> MUST expire/drop session, NOT extend by SessionTTL!
-	p.touchInFlight = true
-	p.handleTouchResp(msgLeaseTouchResp{
-		owner:    owner1,
-		create:   false,
-		reqStart: clk.Now(),
-		result:   TouchSessionResult{ValidFor: 0, ActiveOwners: []string{owner1}},
-	})
-	if p.sessionActive || p.owner == owner1 || len(p.shards) != 0 || p.stats.SessionLosses != 1 {
-		t.Fatalf("ValidFor=0 wrongly extended session: active=%v ownerSame=%v shards=%d losses=%d",
-			p.sessionActive, p.owner == owner1, len(p.shards), p.stats.SessionLosses)
-	}
-}
-
-// [P2 #6] Shutdown flushes unacknowledged in-flight AdvanceSlots watermarks before closing session.
-func TestShutdownFlushesUnacknowledgedInFlightAdvanceSlots(t *testing.T) {
-	clk := newTestClock(time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC))
-	slot0 := SlotOf(clk.Now())
-	base := NewMemoryStore().WithClock(clk.Now)
+	base := NewMemoryStore()
 
 	advanceEntered := make(chan struct{})
 	var firstBlocked atomic.Bool
 	store := &hookStore{
 		MemoryStore: base,
-		onAdvance: func(ctx context.Context, owner string, shards []uint32, slot int64) error {
+		onSave: func(ctx context.Context, marks map[uint32]Watermark) error {
 			if firstBlocked.CompareAndSwap(false, true) {
 				close(advanceEntered)
-				<-ctx.Done() // Simulate slow in-flight AdvanceSlots canceled by Terminate!
+				<-ctx.Done() // Simulate slow in-flight save canceled by Terminate!
 				return ctx.Err()
 			}
-			return base.AdvanceSlots(ctx, owner, shards, slot)
+			return base.SaveWatermarks(ctx, marks)
 		},
 	}
 
 	node := startTestNode(t, "shutdown-flush@localhost")
-	schedPID, err := node.Spawn(Factory(store, nil, SchedulerOptions{
-		ShardCount:           1,
-		SessionTTL:           10 * time.Minute,
-		SessionRenewInterval: 200 * time.Millisecond,
-		LeaseSafetyMargin:    5 * time.Second,
-		ReconcileInterval:    50 * time.Millisecond,
-		SyncInterval:         5 * time.Second,
-		SlotFlushInterval:    30 * time.Millisecond,
-		InitDelay:            10 * time.Millisecond,
-		CleanupInterval:      -1,
-		Clock:                clk.Now,
+	schedPID, err := node.Spawn(Factory(store, testBook(node.Name()), SchedulerOptions{
+		ShardCount:        1,
+		RetryInterval:     50 * time.Millisecond,
+		SyncInterval:      5 * time.Second,
+		SlotFlushInterval: 30 * time.Millisecond,
+		InitDelay:         10 * time.Millisecond,
+		CleanupInterval:   -1,
+		Clock:             clk.Now,
 	}), gen.ProcessOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	_ = schedPID
 
-	// Wait until flushDirtySlots has started the first (blocked) AdvanceSlots call.
+	// Wait until flushDirtySlots has started the first (blocked) save call.
 	select {
 	case <-advanceEntered:
 	case <-time.After(3 * time.Second):
-		t.Fatal("timed out waiting for in-flight AdvanceSlots")
+		t.Fatal("timed out waiting for in-flight save")
 	}
 
-	// Shut down node while AdvanceSlots is still unacknowledged: Terminate must still flush slot0!
+	// Shut down node while save is still unacknowledged: Terminate must still flush slot0!
 	node.Stop()
 	node.Wait()
 
-	if _, persisted := base.ShardStateSnapshot(0); persisted != slot0 {
+	if persisted := persistedSlot(base, 0); persisted != slot0 {
 		t.Fatalf("expected Terminate to flush unacknowledged slot %d, got %d", slot0, persisted)
 	}
 }
 
-// [P2 #7 & #8] Cap renewal delay against remaining safe lifetime and preserve monotonic clock in p.now().
-func TestRenewalDelayCapAndMonotonicClockPreserved(t *testing.T) {
-	// 1. Default clock in p.now() MUST retain monotonic clock reading ("m=").
-	uNodeDefault := unit.StartNode(t, "mono-check@localhost", gen.NodeOptions{})
-	pDefSubj, err := uNodeDefault.Spawn(Factory(NewMemoryStore(), nil, SchedulerOptions{
-		ShardCount: 1,
-		InitDelay:  time.Hour,
-	}), gen.ProcessOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	pDef := pDefSubj.Behavior().(*Process)
-	if !strings.Contains(pDef.now().String(), "m=") {
-		t.Fatalf("expected p.now() to preserve monotonic clock reading, got %q", pDef.now().String())
-	}
-
-	// 2. Tight renewal config (TTL=10s, Safety=1s, Renew=8.9s) and short store-granted ValidFor=2s
-	// must keep the session alive continuously without dropping shards across multiple renewals!
-	base := NewMemoryStore()
-	store := &hookStore{
-		MemoryStore: base,
-		onTouch: func(ctx context.Context, owner string, ttl time.Duration, create bool) (TouchSessionResult, error) {
-			res, err := base.TouchSession(ctx, owner, ttl, create)
-			if err == nil {
-				// Store grants a shorter lifetime (400ms) than requested TTL (10s)!
-				res.ValidFor = 400 * time.Millisecond
-			}
-			return res, err
-		},
-	}
-
-	node := startTestNode(t, "renew-cap@localhost")
-	schedPID, err := node.Spawn(Factory(store, nil, SchedulerOptions{
-		ShardCount:           1,
-		SessionTTL:           10 * time.Second,
-		SessionRenewInterval: 8900 * time.Millisecond, // tight interval + jitter would exceed 9s / 400ms without cap
-		LeaseSafetyMargin:    50 * time.Millisecond,
-		OperationTimeout:     2 * time.Second,
-		ReconcileInterval:    50 * time.Millisecond,
-		SyncInterval:         5 * time.Second,
-		SlotFlushInterval:    50 * time.Millisecond,
-		InitDelay:            10 * time.Millisecond,
-		CleanupInterval:      -1,
-	}), gen.ProcessOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	waitCond(t, 3*time.Second, func() bool {
-		return getStats(t, node, schedPID).ActiveShards == 1
-	}, "node active with short store-granted ValidFor")
-
-	// Stay alive across > 2x the 400ms granted ValidFor: must keep renewing with 0 SessionLosses!
-	time.Sleep(650 * time.Millisecond)
-	st := getStats(t, node, schedPID)
-	if !st.SessionActive || st.SessionLosses != 0 || st.ActiveShards != 1 {
-		t.Fatalf("expected healthy capped renewals with 0 session losses, got %+v", st)
-	}
-	if base.Metrics.TouchSessionCalls.Load() < 3 {
-		t.Fatalf("expected multiple capped TouchSession renewals, got %d", base.Metrics.TouchSessionCalls.Load())
-	}
-}
-
-// [P2 #9] Enforce persisted watermark in drainDue when a shard's lastSlot is ahead of local activeSlot.
 func TestDrainDueEnforcesPersistedWatermarkAheadOfLocalClock(t *testing.T) {
 	clk := newTestClock(time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC))
 	slot0 := SlotOf(clk.Now())
-	store := NewMemoryStore().WithClock(clk.Now)
+	store := NewMemoryStore()
 
 	// Shard 0 already completed slot0+1 on a clock-ahead peer; Shard 1 is behind at slot0-1.
-	_, _ = store.TouchSession(context.Background(), "ahead#1", time.Minute, true)
-	_, _ = store.AcquireShards(context.Background(), "ahead#1", []uint32{0, 1})
-	_ = store.AdvanceSlots(context.Background(), "ahead#1", []uint32{0}, slot0+1)
-	_ = store.AdvanceSlots(context.Background(), "ahead#1", []uint32{1}, slot0-1)
-	_ = store.CloseSession(context.Background(), "ahead#1")
+	if err := store.SaveWatermarks(context.Background(), map[uint32]Watermark{0: checkpoint(slot0+1, false), 1: checkpoint(slot0-1, false)}); err != nil {
+		t.Fatal(err)
+	}
 
 	store.UpsertRecurring(RecurringJob{ID: "job-s0", Shard: 0, Schedule: "* * * * *", Target: "receiver"})
 	store.UpsertRecurring(RecurringJob{ID: "job-s1", Shard: 1, Schedule: "* * * * *", Target: "receiver"})
@@ -503,17 +86,14 @@ func TestDrainDueEnforcesPersistedWatermarkAheadOfLocalClock(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	schedPID, err := node.Spawn(Factory(store, nil, SchedulerOptions{
-		ShardCount:           2,
-		SessionTTL:           10 * time.Minute,
-		SessionRenewInterval: 200 * time.Millisecond,
-		LeaseSafetyMargin:    5 * time.Second,
-		ReconcileInterval:    40 * time.Millisecond,
-		SyncInterval:         5 * time.Second,
-		SlotFlushInterval:    40 * time.Millisecond,
-		InitDelay:            10 * time.Millisecond,
-		CleanupInterval:      -1,
-		Clock:                clk.Now,
+	schedPID, err := node.Spawn(Factory(store, testBook(node.Name()), SchedulerOptions{
+		ShardCount:        2,
+		RetryInterval:     40 * time.Millisecond,
+		SyncInterval:      5 * time.Second,
+		SlotFlushInterval: 40 * time.Millisecond,
+		InitDelay:         10 * time.Millisecond,
+		CleanupInterval:   -1,
+		Clock:             clk.Now,
 	}), gen.ProcessOptions{})
 	if err != nil {
 		t.Fatal(err)
@@ -555,11 +135,11 @@ func TestDrainDueEnforcesPersistedWatermarkAheadOfLocalClock(t *testing.T) {
 	}, "both job-s0 and job-s1 fired at slot0+2")
 }
 
-// [P2 #10] Keep dispatch workers tracked after a failed send so MessageDownPID replaces them.
+// Keep dispatch workers tracked after a failed send so MessageDownPID replaces them.
 func TestDispatchWorkerTrackedAndReplacedAfterFailedSend(t *testing.T) {
 	clk := newTestClock(time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC))
 	slot0 := SlotOf(clk.Now())
-	store := NewMemoryStore().WithClock(clk.Now)
+	store := NewMemoryStore()
 
 	node := startTestNode(t, "disp-track@localhost")
 	var delivered atomic.Int32
@@ -571,19 +151,16 @@ func TestDispatchWorkerTrackedAndReplacedAfterFailedSend(t *testing.T) {
 		return len(items), 0, nil
 	})
 
-	schedPID, err := node.Spawn(Factory(store, nil, SchedulerOptions{
-		ShardCount:           1,
-		DispatchWorkers:      1, // single dispatch worker!
-		Trigger:              customTrig,
-		SessionTTL:           10 * time.Minute,
-		SessionRenewInterval: 200 * time.Millisecond,
-		LeaseSafetyMargin:    5 * time.Second,
-		ReconcileInterval:    40 * time.Millisecond,
-		SyncInterval:         5 * time.Second,
-		SlotFlushInterval:    40 * time.Millisecond,
-		InitDelay:            10 * time.Millisecond,
-		CleanupInterval:      -1,
-		Clock:                clk.Now,
+	schedPID, err := node.Spawn(Factory(store, testBook(node.Name()), SchedulerOptions{
+		ShardCount:        1,
+		DispatchWorkers:   1, // single dispatch worker!
+		Trigger:           customTrig,
+		RetryInterval:     40 * time.Millisecond,
+		SyncInterval:      5 * time.Second,
+		SlotFlushInterval: 40 * time.Millisecond,
+		InitDelay:         10 * time.Millisecond,
+		CleanupInterval:   -1,
+		Clock:             clk.Now,
 	}), gen.ProcessOptions{})
 	if err != nil {
 		t.Fatal(err)
@@ -595,7 +172,7 @@ func TestDispatchWorkerTrackedAndReplacedAfterFailedSend(t *testing.T) {
 
 	// Also directly verify Process state machine when Send fails to a dead worker before MessageDownPID arrives:
 	uNode := unit.StartNode(t, "disp-unit@localhost", gen.NodeOptions{})
-	pSubj, err := uNode.Spawn(Factory(store, nil, SchedulerOptions{
+	pSubj, err := uNode.Spawn(Factory(store, testBook(uNode.Name()), SchedulerOptions{
 		ShardCount:      1,
 		DispatchWorkers: 1,
 		InitDelay:       time.Hour,
@@ -606,9 +183,6 @@ func TestDispatchWorkerTrackedAndReplacedAfterFailedSend(t *testing.T) {
 	}
 	p := pSubj.Behavior().(*Process)
 	p.dispatchQueue = newBoundedDispatchQueue(16)
-	p.newSessionIdentity()
-	p.sessionActive = true
-	p.sessionDeadline = clk.Now().Add(time.Minute)
 
 	deadPID := gen.PID{Node: uNode.Name(), ID: 999999}
 	p.dispatchWorkers[deadPID] = struct{}{}
@@ -641,11 +215,11 @@ func TestDispatchWorkerTrackedAndReplacedAfterFailedSend(t *testing.T) {
 	}, "replaced single dispatch worker delivered job after crash")
 }
 
-// [P2 #11] Late scan/sync replies from an older task/request must not clobber a worker's new assignment.
+// Late scan/sync replies from an older task/request must not clobber a worker's new assignment.
 func TestStaleScanAndSyncRepliesDoNotClobberNewAssignments(t *testing.T) {
 	clk := newTestClock(time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC))
 	uNode := unit.StartNode(t, "stale-reply@localhost", gen.NodeOptions{})
-	pSubj, err := uNode.Spawn(Factory(NewMemoryStore().WithClock(clk.Now), nil, SchedulerOptions{
+	pSubj, err := uNode.Spawn(Factory(NewMemoryStore(), testBook(uNode.Name()), SchedulerOptions{
 		ShardCount: 2,
 		InitDelay:  time.Hour,
 		Clock:      clk.Now,
@@ -654,20 +228,17 @@ func TestStaleScanAndSyncRepliesDoNotClobberNewAssignments(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := pSubj.Behavior().(*Process)
-	p.newSessionIdentity()
-	p.sessionActive = true
-	p.sessionDeadline = clk.Now().Add(time.Minute)
 
 	scanW := gen.PID{Node: uNode.Name(), ID: 101}
 	syncW := gen.PID{Node: uNode.Name(), ID: 102}
 	p.scanWorkers[scanW] = 2
 	p.syncWorkers[syncW] = &syncAssignment{reqID: 2, kind: syncKindPoll, shards: []uint32{0}}
 
-	// Deliver stale replies for taskID=1 / reqID=1 from an old session.
-	p.handleScanPageResp(msgScanPageResp{worker: scanW, taskID: 1, owner: "old#1"})
-	p.handleSyncPollResp(msgSyncPollResp{worker: syncW, reqID: 1, kind: syncKindPoll, owner: "old#1"})
-	p.handleScanOnceResp(msgScanOnceResp{worker: syncW, reqID: 1, owner: "old#1"})
-	p.handleCompactResp(msgCompactResp{worker: syncW, reqID: 1, kind: syncKindCompactOnce, owner: "old#1"})
+	// Deliver stale replies for taskID=1 / reqID=1 from a previous assignment.
+	p.handleScanPageResp(msgScanPageResp{worker: scanW, taskID: 1})
+	p.handleSyncPollResp(msgSyncPollResp{worker: syncW, reqID: 1, kind: syncKindPoll})
+	p.handleScanOnceResp(msgScanOnceResp{worker: syncW, reqID: 1})
+	p.handleCompactResp(msgCompactResp{worker: syncW, reqID: 1, kind: syncKindCompactOnce})
 
 	if p.scanWorkers[scanW] != 2 {
 		t.Fatalf("stale scan reply clobbered worker assignment: got %d want 2", p.scanWorkers[scanW])
@@ -677,57 +248,36 @@ func TestStaleScanAndSyncRepliesDoNotClobberNewAssignments(t *testing.T) {
 	}
 }
 
-// [P2 #12] A hot shard continuously returning HasMore must not starve other active shards from polling.
+// A hot shard continuously returning HasMore must not starve other active shards from polling.
 func TestHotShardFollowUpDoesNotStarveOtherActiveShards(t *testing.T) {
 	clk := newTestClock(time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC))
-	base := NewMemoryStore().WithClock(clk.Now)
+	base := NewMemoryStore()
 	base.UpsertRecurring(RecurringJob{ID: "hot-0", Shard: 0, Schedule: "* * * * *", Target: "sink"})
 	base.UpsertRecurring(RecurringJob{ID: "cold-1", Shard: 1, Schedule: "* * * * *", Target: "sink"})
 
 	var hotActive atomic.Bool
 	store := &hookStore{
 		MemoryStore: base,
-		onPoll: func(ctx context.Context, req PollChangesRequest) (PollChangesResult, error) {
-			res, err := base.PollRecurringChanges(ctx, req)
-			if err != nil || !hotActive.Load() {
-				return res, err
+		onChanges: func(ctx context.Context, c []ShardSyncCursor, n int) ([]Bound, []ChangeRow, error) {
+			if n > 0 && hotActive.Load() && c[0].Shard == 0 {
+				base.UpsertRecurring(RecurringJob{ID: "hot-0", Shard: 0, Schedule: "* * * * *", Target: "sink"})
+				base.DeleteRecurring(0, "tombstone")
 			}
-			// Force shard 0 to ALWAYS report HasMore=true whenever it is polled in active phase!
-			found0 := false
-			for i := range res.Shards {
-				if res.Shards[i].Shard == 0 {
-					res.Shards[i].HasMore = true
-					found0 = true
-				}
-			}
-			if !found0 {
-				for _, sc := range req.Shards {
-					if sc.Shard == 0 {
-						res.Shards = append(res.Shards, ShardChanges{
-							Shard:      0,
-							NextCursor: sc.Cursor,
-							HasMore:    true,
-						})
-					}
-				}
-			}
-			return res, nil
+			return base.Changes(ctx, c, n)
 		},
 	}
 
 	node := startTestNode(t, "hot-poll@localhost")
-	schedPID, err := node.Spawn(Factory(store, nil, SchedulerOptions{
-		ShardCount:           2,
-		ShardOpBatchSize:     1, // strictest possible case: only 1 shard per poll call!
-		SessionTTL:           10 * time.Minute,
-		SessionRenewInterval: 200 * time.Millisecond,
-		LeaseSafetyMargin:    5 * time.Second,
-		ReconcileInterval:    40 * time.Millisecond,
-		SyncInterval:         30 * time.Millisecond,
-		SlotFlushInterval:    50 * time.Millisecond,
-		InitDelay:            10 * time.Millisecond,
-		CleanupInterval:      -1,
-		Clock:                clk.Now,
+	schedPID, err := node.Spawn(Factory(store, testBook(node.Name()), SchedulerOptions{
+		ShardCount:        2,
+		ScanPageSize:      1,
+		ShardOpBatchSize:  1, // strictest possible case: only 1 shard per poll call!
+		RetryInterval:     40 * time.Millisecond,
+		SyncInterval:      30 * time.Millisecond,
+		SlotFlushInterval: 50 * time.Millisecond,
+		InitDelay:         10 * time.Millisecond,
+		CleanupInterval:   -1,
+		Clock:             clk.Now,
 	}), gen.ProcessOptions{})
 	if err != nil {
 		t.Fatal(err)
@@ -747,12 +297,12 @@ func TestHotShardFollowUpDoesNotStarveOtherActiveShards(t *testing.T) {
 	}, "shard 1 polled and observed delete despite shard 0 continuously returning HasMore")
 }
 
-// [P2 #13 & #14] Bounded compaction resumes at an unchanged cursor AND shares a single sync worker fairly.
+// Bounded compaction resumes at an unchanged cursor AND shares a single sync worker fairly.
 func TestBoundedCompactionResumesAtUnchangedCursorAndFairWithSingleSyncWorker(t *testing.T) {
 	clk := newTestClock(time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC))
 	slot0 := SlotOf(clk.Now())
 	// Small compactBatchSize=3 so 10 changes require 4 calls at the exact same appliedCursor!
-	store := NewMemoryStore().WithClock(clk.Now).WithCompactBatchSize(3)
+	store := NewMemoryStore().WithCompactBatchSize(3)
 
 	for i := 0; i < 10; i++ {
 		store.UpsertRecurring(RecurringJob{
@@ -765,19 +315,16 @@ func TestBoundedCompactionResumesAtUnchangedCursorAndFairWithSingleSyncWorker(t 
 	store.PutOnce(OnceJob{ID: "old-once", Shard: 0, Slot: slot0 - 10, Target: "sink"})
 
 	node := startTestNode(t, "compact-fair@localhost")
-	schedPID, err := node.Spawn(Factory(store, nil, SchedulerOptions{
-		ShardCount:           1,
-		SyncWorkers:          1, // single sync worker must run BOTH CompactOnce and CompactChanges!
-		SessionTTL:           10 * time.Minute,
-		SessionRenewInterval: 200 * time.Millisecond,
-		LeaseSafetyMargin:    5 * time.Second,
-		ReconcileInterval:    40 * time.Millisecond,
-		SyncInterval:         5 * time.Second,
-		SlotFlushInterval:    50 * time.Millisecond,
-		OnceRetention:        2 * time.Minute,
-		CleanupInterval:      30 * time.Millisecond,
-		InitDelay:            10 * time.Millisecond,
-		Clock:                clk.Now,
+	schedPID, err := node.Spawn(Factory(store, testBook(node.Name()), SchedulerOptions{
+		ShardCount:        1,
+		SyncWorkers:       1, // single sync worker must run BOTH CompactOnce and CompactChanges!
+		RetryInterval:     40 * time.Millisecond,
+		SyncInterval:      5 * time.Second,
+		SlotFlushInterval: 50 * time.Millisecond,
+		OnceRetention:     2 * time.Minute,
+		CleanupInterval:   30 * time.Millisecond,
+		InitDelay:         10 * time.Millisecond,
+		Clock:             clk.Now,
 	}), gen.ProcessOptions{})
 	if err != nil {
 		t.Fatal(err)
@@ -809,7 +356,7 @@ func TestBoundedCompactionResumesAtUnchangedCursorAndFairWithSingleSyncWorker(t 
 	}, "single sync worker compacted both CompactOnce and all 10 changes across batches at unchanged cursor")
 }
 
-// [P2 #15] Disabled cron (nil store) must not allocate the dispatch queue buffer.
+// Disabled cron (nil store) must not allocate the dispatch queue buffer.
 func TestDisabledCronDoesNotAllocateDispatchQueue(t *testing.T) {
 	uNode := unit.StartNode(t, "disabled-cron@localhost", gen.NodeOptions{})
 	pSubj, err := uNode.Spawn(Factory(nil, nil, SchedulerOptions{}), gen.ProcessOptions{})
@@ -830,11 +377,11 @@ func TestDisabledCronDoesNotAllocateDispatchQueue(t *testing.T) {
 	}
 }
 
-// [P3 #18] Count exact successful one-shot sends rather than min(attemptedOnce, totalSent).
+// Count exact successful one-shot sends rather than min(attemptedOnce, totalSent).
 func TestOnceDispatchedTotalCountsExactSuccessfulOnceSends(t *testing.T) {
 	clk := newTestClock(time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC))
 	slot0 := SlotOf(clk.Now())
-	store := NewMemoryStore().WithClock(clk.Now)
+	store := NewMemoryStore()
 
 	// 1. Local path: 1 recurring to existing "good_sink" + 1 one-shot to non-existent "missing_sink".
 	store.UpsertRecurring(RecurringJob{ID: "rec-ok", Shard: 0, Schedule: "* * * * *", TargetKind: TargetLocalProcess, Target: "good_sink"})
@@ -863,18 +410,15 @@ func TestOnceDispatchedTotalCountsExactSuccessfulOnceSends(t *testing.T) {
 		},
 	}
 
-	schedPID, err := node.Spawn(Factory(store, loc, SchedulerOptions{
-		ShardCount:           1,
-		DispatchWorkers:      1,
-		SessionTTL:           10 * time.Minute,
-		SessionRenewInterval: 200 * time.Millisecond,
-		LeaseSafetyMargin:    5 * time.Second,
-		ReconcileInterval:    40 * time.Millisecond,
-		SyncInterval:         5 * time.Second,
-		SlotFlushInterval:    40 * time.Millisecond,
-		InitDelay:            10 * time.Millisecond,
-		CleanupInterval:      -1,
-		Clock:                clk.Now,
+	schedPID, err := node.Spawn(Factory(store, testTopology{testBook(node.Name()), loc}, SchedulerOptions{
+		ShardCount:        1,
+		DispatchWorkers:   1,
+		RetryInterval:     40 * time.Millisecond,
+		SyncInterval:      5 * time.Second,
+		SlotFlushInterval: 40 * time.Millisecond,
+		InitDelay:         10 * time.Millisecond,
+		CleanupInterval:   -1,
+		Clock:             clk.Now,
 	}), gen.ProcessOptions{})
 	if err != nil {
 		t.Fatal(err)
@@ -894,61 +438,48 @@ func TestOnceDispatchedTotalCountsExactSuccessfulOnceSends(t *testing.T) {
 // hookStore wraps MemoryStore with optional method interceptors for targeted fault tests.
 type hookStore struct {
 	*MemoryStore
-	onTouch    func(ctx context.Context, owner string, ttl time.Duration, create bool) (TouchSessionResult, error)
-	onRelease  func(ctx context.Context, owner string, shards []uint32, slot int64) error
-	onAdvance  func(ctx context.Context, owner string, shards []uint32, slot int64) error
-	onPoll     func(ctx context.Context, req PollChangesRequest) (PollChangesResult, error)
-	onScanOnce func(ctx context.Context, req ScanDueOnceRequest) (ScanDueOnceResult, error)
-	onCompact  func(ctx context.Context, shard uint32, appliedCursor string) error
+	onSave      func(context.Context, map[uint32]Watermark) error
+	onChanges   func(context.Context, []ShardSyncCursor, int) ([]Bound, []ChangeRow, error)
+	onScanOnce  func(context.Context, int64, []uint32, *JobCursor, int) ([]OnceJob, error)
+	onCompact   func(context.Context, []ShardSyncCursor) error
+	onRecurring func(context.Context, []uint32, *JobCursor, int) ([]RecurringJob, error)
 }
 
-func (h *hookStore) TouchSession(ctx context.Context, owner string, ttl time.Duration, create bool) (TouchSessionResult, error) {
-	if h.onTouch != nil {
-		return h.onTouch(ctx, owner, ttl, create)
+func (h *hookStore) SaveWatermarks(ctx context.Context, marks map[uint32]Watermark) error {
+	if h.onSave != nil {
+		return h.onSave(ctx, marks)
 	}
-	return h.MemoryStore.TouchSession(ctx, owner, ttl, create)
+	return h.MemoryStore.SaveWatermarks(ctx, marks)
 }
-
-func (h *hookStore) ReleaseShards(ctx context.Context, owner string, shards []uint32, slot int64) error {
-	if h.onRelease != nil {
-		return h.onRelease(ctx, owner, shards, slot)
+func (h *hookStore) Changes(ctx context.Context, c []ShardSyncCursor, n int) ([]Bound, []ChangeRow, error) {
+	if h.onChanges != nil {
+		return h.onChanges(ctx, c, n)
 	}
-	return h.MemoryStore.ReleaseShards(ctx, owner, shards, slot)
+	return h.MemoryStore.Changes(ctx, c, n)
 }
-
-func (h *hookStore) AdvanceSlots(ctx context.Context, owner string, shards []uint32, slot int64) error {
-	if h.onAdvance != nil {
-		return h.onAdvance(ctx, owner, shards, slot)
-	}
-	return h.MemoryStore.AdvanceSlots(ctx, owner, shards, slot)
-}
-
-func (h *hookStore) PollRecurringChanges(ctx context.Context, req PollChangesRequest) (PollChangesResult, error) {
-	if h.onPoll != nil {
-		return h.onPoll(ctx, req)
-	}
-	return h.MemoryStore.PollRecurringChanges(ctx, req)
-}
-
-func (h *hookStore) ScanDueOnce(ctx context.Context, req ScanDueOnceRequest) (ScanDueOnceResult, error) {
+func (h *hookStore) Once(ctx context.Context, slot int64, ids []uint32, after *JobCursor, n int) ([]OnceJob, error) {
 	if h.onScanOnce != nil {
-		return h.onScanOnce(ctx, req)
+		return h.onScanOnce(ctx, slot, ids, after, n)
 	}
-	return h.MemoryStore.ScanDueOnce(ctx, req)
+	return h.MemoryStore.Once(ctx, slot, ids, after, n)
 }
-
-func (h *hookStore) CompactChanges(ctx context.Context, shard uint32, appliedCursor string) error {
+func (h *hookStore) Recurring(ctx context.Context, ids []uint32, after *JobCursor, n int) ([]RecurringJob, error) {
+	if h.onRecurring != nil {
+		return h.onRecurring(ctx, ids, after, n)
+	}
+	return h.MemoryStore.Recurring(ctx, ids, after, n)
+}
+func (h *hookStore) CompactChanges(ctx context.Context, through []ShardSyncCursor) error {
 	if h.onCompact != nil {
-		return h.onCompact(ctx, shard, appliedCursor)
+		return h.onCompact(ctx, through)
 	}
-	return h.MemoryStore.CompactChanges(ctx, shard, appliedCursor)
+	return h.MemoryStore.CompactChanges(ctx, through)
 }
 
-// Continuous compaction must not keep current-minute one-shot scans or active polling from sync workers.
 func TestCompactionYieldsSyncWorkersToOnceScansAndPolling(t *testing.T) {
 	clk := newTestClock(time.Date(2026, 12, 3, 10, 0, 30, 0, time.UTC))
 	slot0 := SlotOf(clk.Now())
-	base := NewMemoryStore().WithClock(clk.Now)
+	base := NewMemoryStore()
 	const shards = 40
 	for i := 0; i < shards; i++ {
 		base.UpsertRecurring(RecurringJob{ID: fmt.Sprintf("r-%02d", i), Shard: uint32(i), Schedule: "0 0 1 1 *", Target: "sink"})
@@ -956,9 +487,9 @@ func TestCompactionYieldsSyncWorkersToOnceScansAndPolling(t *testing.T) {
 	base.PutOnce(OnceJob{ID: "once-next", Shard: 0, Slot: slot0 + 1, Target: "sink"})
 	store := &hookStore{
 		MemoryStore: base,
-		onCompact: func(ctx context.Context, shard uint32, appliedCursor string) error {
+		onCompact: func(ctx context.Context, through []ShardSyncCursor) error {
 			time.Sleep(100 * time.Millisecond)
-			return base.CompactChanges(ctx, shard, appliedCursor)
+			return base.CompactChanges(ctx, through)
 		},
 	}
 
@@ -970,18 +501,15 @@ func TestCompactionYieldsSyncWorkersToOnceScansAndPolling(t *testing.T) {
 	}, gen.ProcessOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	schedPID, err := node.Spawn(Factory(store, nil, SchedulerOptions{
-		ShardCount:           shards,
-		SessionTTL:           10 * time.Minute,
-		SessionRenewInterval: 200 * time.Millisecond,
-		LeaseSafetyMargin:    5 * time.Second,
-		ReconcileInterval:    40 * time.Millisecond,
-		SyncInterval:         50 * time.Millisecond,
-		SlotFlushInterval:    50 * time.Millisecond,
-		InitDelay:            10 * time.Millisecond,
-		OnceRetention:        -1,
-		CleanupInterval:      50 * time.Millisecond, // shorter than a compaction round: compaction never goes idle
-		Clock:                clk.Now,
+	schedPID, err := node.Spawn(Factory(store, testBook(node.Name()), SchedulerOptions{
+		ShardCount:        shards,
+		RetryInterval:     40 * time.Millisecond,
+		SyncInterval:      50 * time.Millisecond,
+		SlotFlushInterval: 50 * time.Millisecond,
+		InitDelay:         10 * time.Millisecond,
+		OnceRetention:     -1,
+		CleanupInterval:   50 * time.Millisecond, // shorter than a compaction round: compaction never goes idle
+		Clock:             clk.Now,
 	}), gen.ProcessOptions{})
 	if err != nil {
 		t.Fatal(err)
@@ -1008,7 +536,7 @@ func TestCompactionYieldsSyncWorkersToOnceScansAndPolling(t *testing.T) {
 func TestInvalidRecurringUpsertUnloadsActiveJob(t *testing.T) {
 	clk := newTestClock(time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC))
 	slot0 := SlotOf(clk.Now())
-	base := NewMemoryStore().WithClock(clk.Now)
+	base := NewMemoryStore()
 	base.UpsertRecurring(RecurringJob{ID: "job", Shard: 0, Schedule: "* * * * *", Target: "sink"})
 
 	node := startTestNode(t, "invalid-upsert@localhost")
@@ -1019,17 +547,14 @@ func TestInvalidRecurringUpsertUnloadsActiveJob(t *testing.T) {
 	}, gen.ProcessOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	schedPID, err := node.Spawn(Factory(base, nil, SchedulerOptions{
-		ShardCount:           1,
-		SessionTTL:           10 * time.Minute,
-		SessionRenewInterval: 200 * time.Millisecond,
-		LeaseSafetyMargin:    5 * time.Second,
-		ReconcileInterval:    40 * time.Millisecond,
-		SyncInterval:         30 * time.Millisecond,
-		SlotFlushInterval:    50 * time.Millisecond,
-		InitDelay:            10 * time.Millisecond,
-		CleanupInterval:      -1,
-		Clock:                clk.Now,
+	schedPID, err := node.Spawn(Factory(base, testBook(node.Name()), SchedulerOptions{
+		ShardCount:        1,
+		RetryInterval:     40 * time.Millisecond,
+		SyncInterval:      30 * time.Millisecond,
+		SlotFlushInterval: 50 * time.Millisecond,
+		InitDelay:         10 * time.Millisecond,
+		CleanupInterval:   -1,
+		Clock:             clk.Now,
 	}), gen.ProcessOptions{})
 	if err != nil {
 		t.Fatal(err)
@@ -1060,7 +585,7 @@ func TestInvalidRecurringUpsertUnloadsActiveJob(t *testing.T) {
 // A minute burst larger than the dispatch queue waits in the heap instead of being dropped.
 func TestRecurringBurstLargerThanDispatchQueueIsNotDropped(t *testing.T) {
 	clk := newTestClock(time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC))
-	base := NewMemoryStore().WithClock(clk.Now)
+	base := NewMemoryStore()
 	for i := 0; i < 3000; i++ {
 		base.UpsertRecurring(RecurringJob{ID: fmt.Sprintf("j-%04d", i), Shard: 0, Schedule: "* * * * *", TargetKind: TargetActorRoute, Target: gen.Atom(fmt.Sprintf("t-%d", i))})
 	}
@@ -1071,14 +596,11 @@ func TestRecurringBurstLargerThanDispatchQueueIsNotDropped(t *testing.T) {
 		return len(items), 0, nil
 	})
 	node := startTestNode(t, "burst-backpressure@localhost")
-	schedPID, err := node.Spawn(Factory(base, nil, SchedulerOptions{
+	schedPID, err := node.Spawn(Factory(base, testBook(node.Name()), SchedulerOptions{
 		ShardCount:           1,
 		MaxPendingDispatches: 1000,
 		Trigger:              trig,
-		SessionTTL:           10 * time.Minute,
-		SessionRenewInterval: 200 * time.Millisecond,
-		LeaseSafetyMargin:    5 * time.Second,
-		ReconcileInterval:    40 * time.Millisecond,
+		RetryInterval:        40 * time.Millisecond,
 		SyncInterval:         5 * time.Second,
 		SlotFlushInterval:    50 * time.Millisecond,
 		InitDelay:            10 * time.Millisecond,
@@ -1094,57 +616,13 @@ func TestRecurringBurstLargerThanDispatchQueueIsNotDropped(t *testing.T) {
 		t.Fatalf("burst dropped %d items", st.DroppedDispatches)
 	}
 	waitCond(t, 3*time.Second, func() bool {
-		_, persisted := base.ShardStateSnapshot(0)
+		persisted := persistedSlot(base, 0)
 		return persisted == SlotOf(clk.Now())
 	}, "slot completes after the paced drain")
 }
 
-// A session that expires only locally is closed in storage, so the node reclaims its shards
-// without waiting for the abandoned session's storage TTL.
-func TestLocalSessionLossClosesAbandonedSessionAndReclaimsShards(t *testing.T) {
-	schedClk := newTestClock(time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC))
-	storeClk := newTestClock(schedClk.Now()) // storage time stays put: the old session remains live there
-	store := NewMemoryStore().WithClock(storeClk.Now)
-	const shards = 8
-
-	node := startTestNode(t, "local-loss@localhost")
-	schedPID, err := node.Spawn(Factory(store, nil, SchedulerOptions{
-		ShardCount:           shards,
-		SessionTTL:           time.Minute,
-		SessionRenewInterval: 100 * time.Millisecond,
-		LeaseSafetyMargin:    5 * time.Second,
-		ReconcileInterval:    40 * time.Millisecond,
-		SyncInterval:         5 * time.Second,
-		SlotFlushInterval:    50 * time.Millisecond,
-		InitDelay:            10 * time.Millisecond,
-		CleanupInterval:      -1,
-		Clock:                schedClk.Now,
-	}), gen.ProcessOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	waitCond(t, 3*time.Second, func() bool {
-		return getStats(t, node, schedPID).ActiveShards == shards
-	}, "all shards active")
-	oldOwner := getStats(t, node, schedPID).Owner
-
-	schedClk.Advance(2 * time.Minute) // pass the local deadline only
-	waitCond(t, 3*time.Second, func() bool {
-		st := getStats(t, node, schedPID)
-		return st.SessionLosses == 1 && st.Owner != oldOwner && st.ActiveShards == shards
-	}, "node reclaimed its shards under a new session")
-
-	if owner, _ := store.ShardStateSnapshot(0); owner == oldOwner {
-		t.Fatalf("shard 0 still owned by abandoned session %s", oldOwner)
-	}
-	res, err := store.TouchSession(context.Background(), oldOwner, time.Minute, false)
-	if !errors.Is(err, ErrSessionLost) {
-		t.Fatalf("abandoned session must be closed in storage: res=%+v err=%v", res, err)
-	}
-}
-
-func routedBurstStore(clk *testClock, n int) *MemoryStore {
-	store := NewMemoryStore().WithClock(clk.Now)
+func routedBurstStore(n int) *MemoryStore {
+	store := NewMemoryStore()
 	for i := 0; i < n; i++ {
 		store.UpsertRecurring(RecurringJob{ID: fmt.Sprintf("r-%03d", i), Shard: 0, Schedule: "* * * * *", TargetKind: TargetActorRoute, Target: gen.Atom(fmt.Sprintf("t-%d", i))})
 	}
@@ -1153,17 +631,14 @@ func routedBurstStore(clk *testClock, n int) *MemoryStore {
 
 func drainTestOptions(clk *testClock, trig Trigger) SchedulerOptions {
 	return SchedulerOptions{
-		ShardCount:           1,
-		Trigger:              trig,
-		SessionTTL:           10 * time.Minute,
-		SessionRenewInterval: 100 * time.Millisecond,
-		LeaseSafetyMargin:    5 * time.Second,
-		ReconcileInterval:    40 * time.Millisecond,
-		SyncInterval:         5 * time.Second,
-		SlotFlushInterval:    30 * time.Millisecond,
-		InitDelay:            10 * time.Millisecond,
-		CleanupInterval:      -1,
-		Clock:                clk.Now,
+		ShardCount:        1,
+		Trigger:           trig,
+		RetryInterval:     40 * time.Millisecond,
+		SyncInterval:      5 * time.Second,
+		SlotFlushInterval: 30 * time.Millisecond,
+		InitDelay:         10 * time.Millisecond,
+		CleanupInterval:   -1,
+		Clock:             clk.Now,
 	}
 }
 
@@ -1171,7 +646,7 @@ func drainTestOptions(clk *testClock, trig Trigger) SchedulerOptions {
 func TestWatermarkWaitsForRoutedTriggersToLeaveDispatch(t *testing.T) {
 	clk := newTestClock(time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC))
 	slot0 := SlotOf(clk.Now())
-	store := routedBurstStore(clk, 10)
+	store := routedBurstStore(10)
 	release := make(chan struct{})
 	var fired atomic.Int64
 	trig := TriggerFunc(func(ctx context.Context, p gen.Process, l RouteLocator, items []DispatchItem) (int, int, error) {
@@ -1186,29 +661,28 @@ func TestWatermarkWaitsForRoutedTriggersToLeaveDispatch(t *testing.T) {
 	opts := drainTestOptions(clk, trig)
 	opts.DispatchTimeout = time.Minute
 	node := startTestNode(t, "watermark-delivery@localhost")
-	if _, err := node.Spawn(Factory(store, nil, opts), gen.ProcessOptions{}); err != nil {
+	if _, err := node.Spawn(Factory(store, testBook(node.Name()), opts), gen.ProcessOptions{}); err != nil {
 		t.Fatal(err)
 	}
 
 	waitCond(t, 3*time.Second, func() bool {
-		owner, _ := store.ShardStateSnapshot(0)
-		return owner != ""
-	}, "shard acquired")
+		return store.Metrics.OnceCalls.Load() > 0
+	}, "one-shot scan started")
 	time.Sleep(300 * time.Millisecond) // many flush intervals while the slot's triggers are blocked
-	if _, persisted := store.ShardStateSnapshot(0); persisted >= slot0 {
+	if persisted := persistedSlot(store, 0); persisted >= slot0 {
 		t.Fatalf("watermark %d covers slot %d before its triggers were delivered", persisted, slot0)
 	}
 
 	close(release)
 	waitCond(t, 3*time.Second, func() bool {
-		_, persisted := store.ShardStateSnapshot(0)
+		persisted := persistedSlot(store, 0)
 		return fired.Load() == 10 && persisted == slot0
 	}, "watermark advances once triggers are delivered")
 }
 
 func TestShardHandoffRefiresInFlightSlot(t *testing.T) {
 	clk := newTestClock(time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC))
-	store := NewMemoryStore().WithClock(clk.Now)
+	store := NewMemoryStore()
 	opts := drainTestOptions(clk, TriggerFunc(func(ctx context.Context, _ gen.Process, _ RouteLocator, items []DispatchItem) (int, int, error) {
 		<-ctx.Done()
 		return 0, len(items), ctx.Err()
@@ -1220,7 +694,8 @@ func TestShardHandoffRefiresInFlightSlot(t *testing.T) {
 	}
 
 	first := startTestNode(t, "handoff-first@localhost")
-	pid, err := first.Spawn(Factory(store, nil, opts), gen.ProcessOptions{})
+	book := testBook(first.Name())
+	pid, err := first.Spawn(Factory(store, book, opts), gen.ProcessOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1232,13 +707,14 @@ func TestShardHandoffRefiresInFlightSlot(t *testing.T) {
 	opts.Trigger = TriggerFunc(func(_ context.Context, _ gen.Process, _ RouteLocator, items []DispatchItem) (int, int, error) {
 		return len(items), 0, nil
 	})
-	next, err := second.Spawn(Factory(store, nil, opts), gen.ProcessOptions{})
+	book.SetAvailableNodes(core.NewNodeList(first.Name(), second.Name()))
+	next, err := second.Spawn(Factory(store, book, opts), gen.ProcessOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	waitCond(t, 3*time.Second, func() bool {
 		st := getStats(t, second, next)
-		return st.ActiveShards > 0 && st.ActiveShards == st.DesiredShards && st.OnceDispatchedTotal == uint64(st.ActiveShards)
+		return st.ActiveShards > 0 && st.ActiveShards == st.OwnedShards && st.OnceDispatchedTotal == uint64(st.ActiveShards)
 	}, "new owner refired the current slot for every transferred shard")
 }
 
@@ -1246,7 +722,7 @@ func TestShardHandoffRefiresInFlightSlot(t *testing.T) {
 func TestDrainDeliversBacklogAndStopsProducing(t *testing.T) {
 	clk := newTestClock(time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC))
 	slot0 := SlotOf(clk.Now())
-	store := routedBurstStore(clk, 500)
+	store := routedBurstStore(500)
 	var fired atomic.Int64
 	trig := TriggerFunc(func(ctx context.Context, p gen.Process, l RouteLocator, items []DispatchItem) (int, int, error) {
 		time.Sleep(5 * time.Millisecond)
@@ -1257,7 +733,7 @@ func TestDrainDeliversBacklogAndStopsProducing(t *testing.T) {
 	opts.MaxPendingDispatches = 100
 	opts.DispatchWorkers = 2
 	node := startTestNode(t, "drain-backlog@localhost")
-	schedPID, err := node.SpawnRegister(ProcessName, Factory(store, nil, opts), gen.ProcessOptions{})
+	schedPID, err := node.SpawnRegister(ProcessName, Factory(store, testBook(node.Name()), opts), gen.ProcessOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1285,7 +761,7 @@ func TestDrainDeliversBacklogAndStopsProducing(t *testing.T) {
 		t.Fatalf("repeated drain: %v", err)
 	}
 	waitCond(t, 3*time.Second, func() bool {
-		_, persisted := store.ShardStateSnapshot(0)
+		persisted := persistedSlot(store, 0)
 		return persisted == slot0
 	}, "drained slot persisted")
 }
@@ -1293,7 +769,7 @@ func TestDrainDeliversBacklogAndStopsProducing(t *testing.T) {
 // Triggers still undelivered when a node stops are fired again by the next owner instead of being lost.
 func TestStopWithUndeliveredTriggersLetsNextOwnerRefireSlot(t *testing.T) {
 	clk := newTestClock(time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC))
-	store := routedBurstStore(clk, 20)
+	store := routedBurstStore(20)
 	stuck := TriggerFunc(func(ctx context.Context, p gen.Process, l RouteLocator, items []DispatchItem) (int, int, error) {
 		<-ctx.Done()
 		return 0, len(items), ctx.Err()
@@ -1301,12 +777,11 @@ func TestStopWithUndeliveredTriggersLetsNextOwnerRefireSlot(t *testing.T) {
 	opts1 := drainTestOptions(clk, stuck)
 	opts1.DispatchTimeout = time.Minute
 	node1 := startTestNode(t, "stop-stuck@localhost")
-	if _, err := node1.SpawnRegister(ProcessName, Factory(store, nil, opts1), gen.ProcessOptions{}); err != nil {
+	if _, err := node1.SpawnRegister(ProcessName, Factory(store, testBook(node1.Name()), opts1), gen.ProcessOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	waitCond(t, 3*time.Second, func() bool {
-		owner, _ := store.ShardStateSnapshot(0)
-		return owner != ""
+		return store.Metrics.OnceCalls.Load() > 0
 	}, "node1 owns shard 0")
 	time.Sleep(100 * time.Millisecond)
 
@@ -1323,7 +798,7 @@ func TestStopWithUndeliveredTriggersLetsNextOwnerRefireSlot(t *testing.T) {
 		return len(items), 0, nil
 	})
 	node2 := startTestNode(t, "stop-next-owner@localhost")
-	if _, err := node2.Spawn(Factory(store, nil, drainTestOptions(clk, ok)), gen.ProcessOptions{}); err != nil {
+	if _, err := node2.Spawn(Factory(store, testBook(node2.Name()), drainTestOptions(clk, ok)), gen.ProcessOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	waitCond(t, 3*time.Second, func() bool { return fired.Load() == 20 }, "next owner refired the undelivered slot")

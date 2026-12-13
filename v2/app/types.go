@@ -81,7 +81,7 @@ type SimpleNodeOptions struct {
 	NodeForwardWorker    int64                                         // Worker count for forwarding calls/sends. Defaults to 128 to keep hot forwarding paths from stalling on slow lookups or remote calls.
 	LogLevel             gen.LogLevel                                  // Node log level.
 	DefaultLogOptions    gen.DefaultLoggerOptions                      // Default logger configuration.
-	CronStore            CronStore                                     // Distributed cron storage backend (sessions, shard ownership, recurring & one-shot jobs).
+	CronStore            CronStore                                     // Distributed cron storage backend (jobs and watermarks).
 	CronSchedulerOptions CronSchedulerOptions                          // Cron scheduler options.
 	GracefulStopTimeout  time.Duration                                 // Upper bound for draining before Stop shuts the node down. Defaults to 10s.
 	MembershipOptions    system.MembershipOptions                      // Membership refresh, debounce, and retry timing.

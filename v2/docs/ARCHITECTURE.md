@@ -6,7 +6,7 @@
 - `ActorRouter` binds one session to a node instance and decorates Actor, Supervisor, and Pool behaviors.
 - `AddressBook` delegates actor resolution to the router and maintains the topology snapshot for placement.
 - `membership` publishes topology from registrar events and refreshes.
-- `daemon` coordinates recovery; `cron` distributes minute-level recurring and one-shot scheduler shards using session-backed leases.
+- `daemon` coordinates recovery. `cron` distributes minute-level recurring and one-shot jobs through the shared AddressBook.
 
 ## Session and actor lifecycle
 
@@ -68,11 +68,44 @@ Recovery throughput follows task capacity and worker completion. Scanner batches
 
 ## Distributed cron scheduling
 
-`v2/system/cron` runs one state-owning `Process` actor (`extensions_cron`) per node with monitored local I/O actors (`leaseWorker`, `scanWorker` pool, `syncWorker` pool, and pull-mode `dispatchWorker` pool). Storage is abstracted behind a backend-agnostic `cron.Store` (`LeaseStore`, `RecurringStore`, `OnceStore`) plus an optional `cron.CompactableStore` for non-TTL/non-partitioned backends.
+Run Cron on every node in the cluster with the same shard count, ring salt and shared store. Keep node clocks synchronized. One scheduler actor per node owns the local schedule, worker queues and dispatch budget. Monitored workers handle scans, incremental reads, one-shot pages, watermark writes and routed delivery.
 
-- **Session-driven sharding**: Each node maintains one storage session via `TouchSession` (`O(1)` renewal per node) and builds a consistent-hash ring directly from `ActiveOwners` returned by `TouchSession`. Shards (`ShardCount`, default `4096`) are acquired, watermarked (`AdvanceSlots`), and released (`ReleaseShards`, grouped by exact `last_slot`) in bounded batches (`ShardOpBatchSize`, default `200`). Reaching the local session deadline or `ErrSessionLost` drops all local shards, stops new dispatches, closes the abandoned session in storage on a best-effort basis so the node can reclaim its shards without waiting for the storage TTL, allocates a fresh `OwnerID`, and reopens a session.
-- **Recurring jobs**: Cold loads anchor per-shard change cursors (`AnchorShards`), paginate active jobs in `(Shard, ID)` keyset order via `ScanRecurring` with rate limiting, catch up via `PollRecurringChanges`, and activate shards progressively into a compact per-shard indexed min-heap (`~168 B/job` for 1M jobs, zero-allocation pop/reschedule). Steady-state firing performs zero recurring DB scans and syncs mutations via `PollRecurringChanges`.
-- **One-shot jobs & minute slots**: Both recurring and one-shot jobs operate on UTC minute slots (`slot = UnixSec / 60`) with fixed `Skip` misfire semantics. One-shot jobs are never cached in memory; at each minute boundary `syncWorker` streams `ScanDueOnce(slot)` in keyset order with zero DB writes on trigger. A shard's `last_slot` advances only after both its recurring heap is drained for `slot` and `ScanDueOnce(slot)` finishes for that shard.
-- **Delivery & backpressure**: `TargetLocalProcess` dispatches directly from the scheduler actor; `TargetActorRoute` (and custom triggers) pass through a bounded item-level ring buffer (`MaxPendingDispatches`) to pull-mode `dispatchWorker` actors that deduplicate `RouteLocator.Locate` per unique target per batch and enforce `min(now+DispatchTimeout, sessionDeadline)`. The recurring drain and one-shot page size follow free queue capacity, so a minute burst larger than the queue waits in the heap or in storage instead of being dropped. Delivery is best-effort.
-- **Watermarks & graceful drain**: A shard's persisted `last_slot` stays below any minute slot whose routed triggers are still queued or in flight, so triggers lost with a stopping node are fired again by the next owner rather than skipped. `cron.Drain` (called by `app` `Stop()`) stops shard acquisition, finishes the current minute's triggers, starts no new minute, and waits for the dispatch pipeline to empty before the node stops and `Terminate` closes the session.
-- **Storage backends**: `cron.NewMemoryStore()` serves single-process development and tests. [cron-mysql-store.md](cron-mysql-store.md) documents a MySQL reference implementation that applications copy alongside their own driver.
+### Placement and failure boundaries
+
+Membership reads the Registrar, includes the local node and updates the shared AddressBook. On startup and topology notifications, Cron maps each shard key through `PickNode`. The normal sync tick checks the local topology version to cover missed notifications. Unchanged placement retains loaded jobs. A shard that moves away stops producing work locally. Queued sends may still finish. A new assignment loads the shard and discards replies for earlier loads.
+
+| Event | Expected behavior |
+| --- | --- |
+| Stable membership | All nodes compute the same placement. The shared ring separates node names from replica numbers so numeric suffixes remain unambiguous. |
+| Delayed events or a network partition | Divergent views can produce duplicate sends or gaps. On a refresh error, membership keeps the last successful view and retries. A disconnected node can keep scheduling locally. |
+| Crash or forced stop | Peers take over after the Registrar removes the node and membership refreshes. The current minute can repeat. Earlier unmarked minutes follow the ordinary skip policy. |
+| Cron stalls on a registered node | Peers keep assigning the same shards to that node until membership changes. |
+| Same-name restart | AddressBook tracks names. Peers can retain the same placement while the restarted process loads its shards anew. Overlapping processes can both send. |
+
+Registrar failure detection depends on the chosen backend. Membership debounces events and periodically refreshes the view (30 seconds by default). The local test Registrar tracks explicit joins and departures. Use `(JobID, ScheduledAt)` as the idempotency key.
+
+### Loading and steady-state I/O
+
+`cron.Store` has five required methods. The [MySQL reference](cron-mysql-store.md) includes job writes and examples of both optional cleanup methods. `cron.NewMemoryStore()` is intended for local testing.
+
+| Method | Work done by the backend |
+| --- | --- |
+| `LoadWatermarks` | Fetch the requested shard IDs on load. Omit missing keys. |
+| `SaveWatermarks` | Keep the larger signed integer per shard. A batch may be retried after partial success. |
+| `Recurring` | Return up to the requested total row count in (shard, job ID) order strictly after the supplied key. |
+| `Once` | Apply the same ordering within the requested UTC minute. |
+| `Changes` | Return each shard's committed head, cursor expiry and any requested changes in shard and commit order from one snapshot. An empty cursor requests only the head. |
+
+Fill each page to the requested total unless all matching rows are exhausted. A recurring edit and its position must commit together. A cursor must never skip an earlier uncommitted edit. The backend may coalesce edits to one ID and must report expiry if it has discarded required history. Cron records each shard's head before loading, then applies intervening edits. The scheduler requests one extra row for pagination, divides the page budget across shards and advances cursors. Failed pages retain the partial load and yield their worker until retry. Expired cursors reload only the affected shards.
+
+After loading, each shard holds a compact recurring schedule and a min-heap of next occurrences. With the defaults, every five seconds Cron checks versions for active shards in batches of up to 200. Unchanged shards need no job reads. Once per minute it streams one-shot rows for the requested slot and saves progress for changed shards. A one-shot continuation yields to pending incremental reads. Optional cleanup runs every five minutes. Cold loading and rebalancing read the recurring jobs on newly assigned shards. Steady-state scheduling I/O depends on shard count, changes and due one-shots. Routed delivery adds separate route lookups per distinct target in each dispatch batch.
+
+### Delivery and planned handoff
+
+Slots are UTC Unix minutes. Schedule one-shots before their minute starts. An active recurring edit takes effect on a subsequent minute. Ordinary late ticks skip past minutes. A new assignment covers minutes spent loading once it is ready. Local delivery uses the scheduler actor. Routed jobs and custom triggers use a bounded queue and dispatch workers. Free capacity limits both heap draining and one-shot reads.
+
+For a planned roll, call the application node's `Stop()` while the Registrar and job store are reachable. `cron.Drain` stops taking new shards and starting new minutes. It finishes the current work within the shutdown budget and saves the handoff before returning success. Shutdown retries the final save if necessary. Allow enough time for dispatch, storage and shutdown before killing the process.
+
+A shard can advance after its recurring work and one-shot pages finish. Any queued or in-flight dispatch keeps the saved minute below that dispatch's slot. A planned handoff sorts just above the ordinary checkpoint for the same minute. A delayed save cannot move progress backwards or erase that handoff. The next node replays from the following minute through the current minute, preserving each original `ScheduledAt`. A partially sent minute may repeat. Replay uses the recurring definitions valid at takeover and the one-shot rows still retained. Keep one-shot retention longer than the expected handoff.
+
+Progress records scheduling attempts. It cannot certify business completion, detect a stale schedule on an isolated node, or correct a fast clock. Failed sends, unavailable storage during shutdown and long partitions can cause missed deliveries. Watch dispatch error counters and membership health when rolling.

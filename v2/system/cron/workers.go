@@ -10,7 +10,7 @@ import (
 	"ergo.services/ergo/gen"
 )
 
-// pageRateLimiter bounds concurrent ScanRecurring page queries per node without background goroutines.
+// pageRateLimiter bounds concurrent recurring page queries per node without background goroutines.
 type pageRateLimiter struct {
 	mu          sync.Mutex
 	interval    time.Duration
@@ -62,180 +62,41 @@ func (l *pageRateLimiter) Wait(ctx context.Context) error {
 	}
 }
 
-// --- LeaseWorker messages & actor ---
-
-type msgLeaseTouchReq struct {
+type msgSaveReq struct {
 	parentCtx context.Context
-	owner     string
-	ttl       time.Duration
-	create    bool
+	marks     map[uint32]Watermark
 	timeout   time.Duration
+	batchSize int
 }
 
-type msgLeaseTouchResp struct {
-	owner    string
-	create   bool
-	reqStart time.Time
-	result   TouchSessionResult
-	err      error
+type msgSaveResp struct {
+	marks map[uint32]Watermark
+	err   error
 }
 
-type msgLeaseAcquireReq struct {
-	parentCtx context.Context
-	owner     string
-	shards    []uint32
-	timeout   time.Duration
-}
-
-type msgLeaseAcquireResp struct {
-	owner     string
-	requested []uint32
-	acquired  []AcquiredShard
-	err       error
-}
-
-type msgLeaseAdvanceReq struct {
-	parentCtx context.Context
-	owner     string
-	shards    []uint32
-	slot      int64
-	timeout   time.Duration
-}
-
-type msgLeaseAdvanceResp struct {
-	owner  string
-	shards []uint32
-	slot   int64
-	err    error
-}
-
-type msgLeaseReleaseReq struct {
-	parentCtx context.Context
-	owner     string
-	shards    []uint32
-	slot      int64
-	timeout   time.Duration
-}
-
-type msgLeaseReleaseResp struct {
-	owner  string
-	shards []uint32
-	slot   int64
-	err    error
-}
-
-type msgLeaseCloseReq struct {
-	owner   string
-	timeout time.Duration
-}
-
-type leaseWorker struct {
+type watermarkWorker struct {
 	act.Actor
 	parent gen.PID
-	store  LeaseStore
-	clock  func() time.Time
+	store  Store
 }
 
-func (w *leaseWorker) Init(...any) error { return nil }
+func (w *watermarkWorker) Init(...any) error { return nil }
 
-func (w *leaseWorker) HandleMessage(_ gen.PID, message any) error {
-	switch req := message.(type) {
-	case msgLeaseTouchReq:
-		w.handleTouch(req)
-	case msgLeaseAcquireReq:
-		w.handleAcquire(req)
-	case msgLeaseAdvanceReq:
-		w.handleAdvance(req)
-	case msgLeaseReleaseReq:
-		w.handleRelease(req)
-	case msgLeaseCloseReq:
-		w.handleClose(req)
+func (w *watermarkWorker) HandleMessage(_ gen.PID, message any) error {
+	req, ok := message.(msgSaveReq)
+	if !ok {
+		return nil
 	}
+	resp := msgSaveResp{marks: req.marks}
+	defer func() { _ = w.Send(w.parent, resp) }()
+	resp.err = saveBatches(req.parentCtx, w.store, req.marks, req.batchSize, req.timeout)
 	return nil
-}
-
-// handleClose closes an abandoned session without a reply; the parent's session context is already canceled.
-func (w *leaseWorker) handleClose(req msgLeaseCloseReq) {
-	defer func() { _ = recover() }()
-	ctx, cancel := context.WithTimeout(context.Background(), req.timeout)
-	defer cancel()
-	if err := w.store.CloseSession(ctx, req.owner); err != nil {
-		w.Log().Warning("cron close abandoned session %s failed: %v", req.owner, err)
-	}
-}
-
-func (w *leaseWorker) handleTouch(req msgLeaseTouchReq) {
-	resp := msgLeaseTouchResp{
-		owner:    req.owner,
-		create:   req.create,
-		reqStart: w.clock(),
-	}
-	defer func() {
-		if r := recover(); r != nil {
-			resp.err = fmt.Errorf("cron touch session panic: %v", r)
-		}
-		_ = w.Send(w.parent, resp)
-	}()
-	ctx, cancel := context.WithTimeout(nonNilCtx(req.parentCtx), req.timeout)
-	defer cancel()
-	resp.result, resp.err = w.store.TouchSession(ctx, req.owner, req.ttl, req.create)
-}
-
-func (w *leaseWorker) handleAcquire(req msgLeaseAcquireReq) {
-	resp := msgLeaseAcquireResp{
-		owner:     req.owner,
-		requested: req.shards,
-	}
-	defer func() {
-		if r := recover(); r != nil {
-			resp.err = fmt.Errorf("cron acquire shards panic: %v", r)
-		}
-		_ = w.Send(w.parent, resp)
-	}()
-	ctx, cancel := context.WithTimeout(nonNilCtx(req.parentCtx), req.timeout)
-	defer cancel()
-	resp.acquired, resp.err = w.store.AcquireShards(ctx, req.owner, req.shards)
-}
-
-func (w *leaseWorker) handleAdvance(req msgLeaseAdvanceReq) {
-	resp := msgLeaseAdvanceResp{
-		owner:  req.owner,
-		shards: req.shards,
-		slot:   req.slot,
-	}
-	defer func() {
-		if r := recover(); r != nil {
-			resp.err = fmt.Errorf("cron advance slots panic: %v", r)
-		}
-		_ = w.Send(w.parent, resp)
-	}()
-	ctx, cancel := context.WithTimeout(nonNilCtx(req.parentCtx), req.timeout)
-	defer cancel()
-	resp.err = w.store.AdvanceSlots(ctx, req.owner, req.shards, req.slot)
-}
-
-func (w *leaseWorker) handleRelease(req msgLeaseReleaseReq) {
-	resp := msgLeaseReleaseResp{
-		owner:  req.owner,
-		shards: req.shards,
-		slot:   req.slot,
-	}
-	defer func() {
-		if r := recover(); r != nil {
-			resp.err = fmt.Errorf("cron release shards panic: %v", r)
-		}
-		_ = w.Send(w.parent, resp)
-	}()
-	ctx, cancel := context.WithTimeout(nonNilCtx(req.parentCtx), req.timeout)
-	defer cancel()
-	resp.err = w.store.ReleaseShards(ctx, req.owner, req.shards, req.slot)
 }
 
 // --- ScanWorker messages & actor ---
 
 type msgScanPageReq struct {
 	taskID     uint64
-	owner      string
 	taskCtx    context.Context
 	shards     []uint32
 	cursor     *JobCursor
@@ -247,7 +108,7 @@ type msgScanPageReq struct {
 type msgScanPageResp struct {
 	worker       gen.PID
 	taskID       uint64
-	owner        string
+	marks        map[uint32]Watermark
 	anchors      map[uint32]string
 	jobs         []compiledRecurring
 	invalidCount int
@@ -259,7 +120,7 @@ type msgScanPageResp struct {
 type scanWorker struct {
 	act.Actor
 	parent  gen.PID
-	store   RecurringStore
+	store   Store
 	limiter *pageRateLimiter
 }
 
@@ -273,7 +134,6 @@ func (w *scanWorker) HandleMessage(_ gen.PID, message any) error {
 	resp := msgScanPageResp{
 		worker: w.PID(),
 		taskID: req.taskID,
-		owner:  req.owner,
 	}
 	defer func() {
 		if r := recover(); r != nil {
@@ -289,8 +149,16 @@ func (w *scanWorker) HandleMessage(_ gen.PID, message any) error {
 	}
 
 	if req.needAnchor {
+		ctx, cancel := context.WithTimeout(parentCtx, req.timeout)
+		marks, err := w.store.LoadWatermarks(ctx, req.shards)
+		cancel()
+		if err != nil {
+			resp.err = err
+			return nil
+		}
+		resp.marks = marks
 		anchorCtx, cancel := context.WithTimeout(parentCtx, req.timeout)
-		anchors, err := w.store.AnchorShards(anchorCtx, req.shards)
+		anchors, err := anchors(anchorCtx, w.store, req.shards)
 		cancel()
 		if err != nil {
 			resp.err = err
@@ -300,19 +168,15 @@ func (w *scanWorker) HandleMessage(_ gen.PID, message any) error {
 	}
 
 	scanCtx, cancel := context.WithTimeout(parentCtx, req.timeout)
-	res, err := w.store.ScanRecurring(scanCtx, ScanRecurringRequest{
-		Shards: req.shards,
-		Cursor: req.cursor,
-		Limit:  req.limit,
-	})
+	rows, next, err := recurringPage(scanCtx, w.store, req.shards, req.cursor, req.limit)
 	cancel()
 	if err != nil {
 		resp.err = err
 		return nil
 	}
 
-	compiled := make([]compiledRecurring, 0, len(res.Jobs))
-	for _, job := range res.Jobs {
+	compiled := make([]compiledRecurring, 0, len(rows))
+	for _, job := range rows {
 		cj, err := compileRecurring(job)
 		if err != nil {
 			resp.invalidCount++
@@ -322,7 +186,7 @@ func (w *scanWorker) HandleMessage(_ gen.PID, message any) error {
 		compiled = append(compiled, cj)
 	}
 	resp.jobs = compiled
-	resp.nextCursor = res.NextCursor
+	resp.nextCursor = next
 	return nil
 }
 
@@ -341,7 +205,6 @@ const (
 type msgSyncPollReq struct {
 	reqID     uint64
 	kind      syncKind
-	owner     string
 	parentCtx context.Context
 	shards    []ShardSyncCursor
 	loadIDs   map[uint32]uint64
@@ -353,10 +216,9 @@ type msgSyncPollResp struct {
 	worker       gen.PID
 	reqID        uint64
 	kind         syncKind
-	owner        string
 	requested    []uint32
 	loadIDs      map[uint32]uint64
-	result       PollChangesResult
+	result       []shardChanges
 	compiled     map[uint32][]compiledJobChange
 	invalidCount int
 	invalidErr   error
@@ -372,8 +234,6 @@ type compiledJobChange struct {
 type msgScanOnceReq struct {
 	reqID     uint64
 	taskID    uint64
-	roundID   uint64
-	owner     string
 	slot      int64
 	parentCtx context.Context
 	shards    []uint32
@@ -386,8 +246,6 @@ type msgScanOnceResp struct {
 	worker     gen.PID
 	reqID      uint64
 	taskID     uint64
-	roundID    uint64
-	owner      string
 	slot       int64
 	jobs       []OnceJob
 	nextCursor *JobCursor
@@ -395,31 +253,25 @@ type msgScanOnceResp struct {
 }
 
 type msgCompactReq struct {
-	reqID         uint64
-	kind          syncKind
-	owner         string
-	parentCtx     context.Context
-	beforeSlot    int64
-	shard         uint32
-	appliedCursor string
-	timeout       time.Duration
+	reqID      uint64
+	kind       syncKind
+	parentCtx  context.Context
+	beforeSlot int64
+	through    []ShardSyncCursor
+	timeout    time.Duration
 }
 
 type msgCompactResp struct {
-	worker        gen.PID
-	reqID         uint64
-	kind          syncKind
-	owner         string
-	shard         uint32
-	appliedCursor string
-	err           error
+	worker gen.PID
+	reqID  uint64
+	kind   syncKind
+	err    error
 }
 
 type syncWorker struct {
 	act.Actor
-	parent      gen.PID
-	store       Store
-	compactable CompactableStore
+	parent gen.PID
+	store  Jobs
 }
 
 func (w *syncWorker) Init(...any) error { return nil }
@@ -445,7 +297,6 @@ func (w *syncWorker) handlePoll(req msgSyncPollReq) {
 		worker:    w.PID(),
 		reqID:     req.reqID,
 		kind:      req.kind,
-		owner:     req.owner,
 		requested: requested,
 		loadIDs:   req.loadIDs,
 	}
@@ -458,18 +309,15 @@ func (w *syncWorker) handlePoll(req msgSyncPollReq) {
 
 	ctx, cancel := context.WithTimeout(nonNilCtx(req.parentCtx), req.timeout)
 	defer cancel()
-	res, err := w.store.PollRecurringChanges(ctx, PollChangesRequest{
-		Shards: req.shards,
-		Limit:  req.limit,
-	})
+	res, err := changePage(ctx, w.store, req.shards, req.limit)
 	if err != nil {
 		resp.err = err
 		return
 	}
 	resp.result = res
-	if len(res.Shards) > 0 {
-		resp.compiled = make(map[uint32][]compiledJobChange, len(res.Shards))
-		for _, sc := range res.Shards {
+	if len(res) > 0 {
+		resp.compiled = make(map[uint32][]compiledJobChange, len(res))
+		for _, sc := range res {
 			if sc.ResyncRequired || len(sc.Changes) == 0 {
 				continue
 			}
@@ -506,12 +354,10 @@ func (w *syncWorker) handlePoll(req msgSyncPollReq) {
 
 func (w *syncWorker) handleOnce(req msgScanOnceReq) {
 	resp := msgScanOnceResp{
-		worker:  w.PID(),
-		reqID:   req.reqID,
-		taskID:  req.taskID,
-		roundID: req.roundID,
-		owner:   req.owner,
-		slot:    req.slot,
+		worker: w.PID(),
+		reqID:  req.reqID,
+		taskID: req.taskID,
+		slot:   req.slot,
 	}
 	defer func() {
 		if r := recover(); r != nil {
@@ -522,28 +368,20 @@ func (w *syncWorker) handleOnce(req msgScanOnceReq) {
 
 	ctx, cancel := context.WithTimeout(nonNilCtx(req.parentCtx), req.timeout)
 	defer cancel()
-	res, err := w.store.ScanDueOnce(ctx, ScanDueOnceRequest{
-		Slot:   req.slot,
-		Shards: req.shards,
-		Cursor: req.cursor,
-		Limit:  req.limit,
-	})
+	rows, next, err := oncePage(ctx, w.store, req.slot, req.shards, req.cursor, req.limit)
 	if err != nil {
 		resp.err = err
 		return
 	}
-	resp.jobs = res.Jobs
-	resp.nextCursor = res.NextCursor
+	resp.jobs = rows
+	resp.nextCursor = next
 }
 
 func (w *syncWorker) handleCompact(req msgCompactReq) {
 	resp := msgCompactResp{
-		worker:        w.PID(),
-		reqID:         req.reqID,
-		kind:          req.kind,
-		owner:         req.owner,
-		shard:         req.shard,
-		appliedCursor: req.appliedCursor,
+		worker: w.PID(),
+		reqID:  req.reqID,
+		kind:   req.kind,
 	}
 	defer func() {
 		if r := recover(); r != nil {
@@ -551,16 +389,13 @@ func (w *syncWorker) handleCompact(req msgCompactReq) {
 		}
 		_ = w.Send(w.parent, resp)
 	}()
-	if w.compactable == nil {
-		return
-	}
 	ctx, cancel := context.WithTimeout(nonNilCtx(req.parentCtx), req.timeout)
 	defer cancel()
 	switch req.kind {
 	case syncKindCompactOnce:
-		resp.err = w.compactable.CompactOnce(ctx, req.beforeSlot)
+		resp.err = w.store.(OnceCompactor).CompactOnce(ctx, req.beforeSlot)
 	case syncKindCompactChanges:
-		resp.err = w.compactable.CompactChanges(ctx, req.shard, req.appliedCursor)
+		resp.err = w.store.(ChangeCompactor).CompactChanges(ctx, req.through)
 	}
 }
 
@@ -571,7 +406,6 @@ type msgDispatchWorkerReady struct {
 }
 
 type msgDispatchBatchReq struct {
-	owner     string
 	parentCtx context.Context
 	items     []DispatchItem
 	deadline  time.Time
@@ -579,7 +413,6 @@ type msgDispatchBatchReq struct {
 
 type msgDispatchBatchResp struct {
 	worker   gen.PID
-	owner    string
 	count    int
 	sent     int
 	failed   int
@@ -607,7 +440,6 @@ func (w *dispatchWorker) HandleMessage(_ gen.PID, message any) error {
 	allOnce := len(req.items) > 0 && req.items[0].Once
 	resp := msgDispatchBatchResp{
 		worker: w.PID(),
-		owner:  req.owner,
 		count:  len(req.items),
 	}
 	defer func() {

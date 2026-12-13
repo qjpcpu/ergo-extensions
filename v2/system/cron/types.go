@@ -2,7 +2,6 @@ package cron
 
 import (
 	"context"
-	"errors"
 	"time"
 
 	"ergo.services/ergo/gen"
@@ -13,9 +12,6 @@ const (
 	LocationUTC       = "UTC"
 	DefaultShardCount = uint32(4096)
 )
-
-// ErrSessionLost indicates that the caller's session no longer exists or has expired.
-var ErrSessionLost = errors.New("cron session lost")
 
 // TargetKind specifies how a triggered job is addressed.
 type TargetKind uint8
@@ -55,30 +51,74 @@ type JobCursor struct {
 	JobID string
 }
 
-// TouchSessionResult reports the confirmed remaining session validity and live session owners.
-type TouchSessionResult struct {
-	ValidFor     time.Duration
-	ActiveOwners []string
+// Watermark is an ordered, opaque shard checkpoint. Backends store it as a
+// signed integer. A planned handoff sorts after the same completed minute
+// and before any progress in the following minute.
+type Watermark int64
+
+func checkpoint(slot int64, handoff bool) Watermark {
+	w := Watermark(slot << 1)
+	if handoff {
+		w++
+	}
+	return w
 }
 
-// AcquiredShard describes a shard currently owned by the caller along with its persisted watermark.
-type AcquiredShard struct {
-	Shard    uint32
-	LastSlot int64 // -1 when no slot has ever been completed.
+func (w Watermark) slot() int64   { return int64(w) >> 1 }
+func (w Watermark) handoff() bool { return w&1 != 0 }
+
+// Store persists jobs and progress. LoadWatermarks omits missing shards.
+// SaveWatermarks keeps the maximum per shard, including across concurrent
+// calls. The scheduler can retry a partially successful batch.
+type Store interface {
+	Jobs
+	LoadWatermarks(ctx context.Context, shards []uint32) (map[uint32]Watermark, error)
+	SaveWatermarks(ctx context.Context, marks map[uint32]Watermark) error
 }
 
-// ScanRecurringRequest paginates active recurring jobs across a sorted, deduplicated shard list.
-type ScanRecurringRequest struct {
-	Shards []uint32
-	Cursor *JobCursor
-	Limit  int
+// Jobs reads sorted shard IDs. Fill each page to n rows across all shards
+// unless the result is exhausted. Returned data must outlive the call.
+// Recurring and Once use (shard, ID) order strictly after the cursor. A nil
+// cursor starts the first page.
+// Changes returns one bound per shard and up to n change rows from the same
+// snapshot, ordered by shard then commit. Include rows after the supplied
+// cursor through Head. An empty cursor requests only the bound. Omit rows
+// for expired cursors so the scheduler can reload those shards.
+type Jobs interface {
+	Recurring(ctx context.Context, shards []uint32, after *JobCursor, n int) ([]RecurringJob, error)
+	Once(ctx context.Context, slot int64, shards []uint32, after *JobCursor, n int) ([]OnceJob, error)
+	Changes(ctx context.Context, cursors []ShardSyncCursor, n int) ([]Bound, []ChangeRow, error)
 }
 
-// ScanRecurringResult returns jobs ordered strictly by (Shard ASC, ID ASC).
-// A nil NextCursor indicates all requested shards have been completely scanned.
-type ScanRecurringResult struct {
-	Jobs       []RecurringJob
-	NextCursor *JobCursor
+// Bound identifies the non-empty latest committed cursor or requests a reload.
+type Bound struct {
+	Shard   uint32
+	Head    string
+	Expired bool
+}
+
+// ChangeRow carries the position immediately after one job change.
+type ChangeRow struct {
+	Shard  uint32
+	Cursor string
+	Change JobChange
+}
+
+// ChangeCompactor optionally reclaims history through each applied cursor.
+type ChangeCompactor interface {
+	CompactChanges(ctx context.Context, through []ShardSyncCursor) error
+}
+
+// OnceCompactor optionally reclaims one-shot jobs older than beforeSlot.
+type OnceCompactor interface {
+	CompactOnce(ctx context.Context, beforeSlot int64) error
+}
+
+// Topology supplies the same membership view used by the other system actors.
+type Topology interface {
+	RouteLocator
+	NodesVersion() int64
+	PickNode(gen.Atom) gen.Atom
 }
 
 // ShardSyncCursor pairs a shard with its last applied opaque change cursor.
@@ -100,89 +140,6 @@ type JobChange struct {
 	Type  JobChangeType
 	Job   RecurringJob
 	JobID string
-}
-
-// ShardChanges carries incremental recurring job changes for one shard.
-type ShardChanges struct {
-	Shard          uint32
-	Changes        []JobChange
-	NextCursor     string
-	HasMore        bool
-	ResyncRequired bool
-}
-
-// PollChangesRequest polls incremental recurring job changes for owned shards.
-// Limit bounds the total number of changes returned across all shards; a shard with changes left
-// out by the limit must be reported with HasMore and its unchanged cursor rather than omitted.
-type PollChangesRequest struct {
-	Shards []ShardSyncCursor
-	Limit  int
-}
-
-// PollChangesResult reports shards that have changes, more pages, or require resync.
-type PollChangesResult struct {
-	Shards []ShardChanges
-}
-
-// ScanDueOnceRequest paginates one-shot jobs due at Slot across a sorted, deduplicated shard list.
-type ScanDueOnceRequest struct {
-	Slot   int64
-	Shards []uint32
-	Cursor *JobCursor
-	Limit  int
-}
-
-// ScanDueOnceResult returns due one-shot jobs ordered strictly by (Shard ASC, ID ASC).
-// A nil NextCursor indicates all requested shards for Slot have been scanned.
-type ScanDueOnceResult struct {
-	Jobs       []OnceJob
-	NextCursor *JobCursor
-}
-
-// LeaseStore manages node-level sessions and shard ownership/watermarks.
-type LeaseStore interface {
-	// TouchSession registers a new session (create=true) or extends a live session (create=false).
-	// When create=false and the session is missing or expired, it must return ErrSessionLost.
-	TouchSession(ctx context.Context, owner string, ttl time.Duration, create bool) (TouchSessionResult, error)
-	// CloseSession terminates the owner's session, making all its shards immediately claimable.
-	CloseSession(ctx context.Context, owner string) error
-	// AcquireShards claims unowned or dead-session shards for a live owner and returns all shards owned by owner.
-	AcquireShards(ctx context.Context, owner string, shards []uint32) ([]AcquiredShard, error)
-	// AdvanceSlots monotonically advances last_slot for shards still owned by owner.
-	AdvanceSlots(ctx context.Context, owner string, shards []uint32, slot int64) error
-	// ReleaseShards releases ownership of shards still owned by owner while recording slot (if slot >= 0).
-	ReleaseShards(ctx context.Context, owner string, shards []uint32, slot int64) error
-}
-
-// RecurringStore provides anchor, keyset scan, and eventual final-state incremental sync for recurring jobs.
-type RecurringStore interface {
-	// AnchorShards captures each shard's current change cursor before starting ScanRecurring.
-	AnchorShards(ctx context.Context, shards []uint32) (map[uint32]string, error)
-	// ScanRecurring paginates active recurring jobs ordered by (Shard ASC, ID ASC).
-	ScanRecurring(ctx context.Context, req ScanRecurringRequest) (ScanRecurringResult, error)
-	// PollRecurringChanges returns committed recurring job changes since each shard's cursor.
-	PollRecurringChanges(ctx context.Context, req PollChangesRequest) (PollChangesResult, error)
-}
-
-// OnceStore provides minute-slot keyset scans for one-shot scheduled jobs.
-type OnceStore interface {
-	ScanDueOnce(ctx context.Context, req ScanDueOnceRequest) (ScanDueOnceResult, error)
-}
-
-// Store is the unified storage contract for the distributed cron scheduler.
-type Store interface {
-	LeaseStore
-	RecurringStore
-	OnceStore
-}
-
-// CompactableStore is an optional extension for backends that want the scheduler to drive periodic compaction.
-type CompactableStore interface {
-	// CompactOnce lets the backend reclaim one-shot jobs older than beforeSlot.
-	// Invoked periodically by the active owner of shard 0; it should reclaim the whole backlog within ctx.
-	CompactOnce(ctx context.Context, beforeSlot int64) error
-	// CompactChanges notifies the backend that shard's active owner has applied changes through appliedCursor.
-	CompactChanges(ctx context.Context, shard uint32, appliedCursor string) error
 }
 
 // RouteLocator resolves global actor route keys to full PIDs (satisfied by v2 AddressBook / ActorRoutes).
@@ -228,9 +185,6 @@ type StatsRequest struct{}
 
 // Stats reports scheduler runtime metrics.
 type Stats struct {
-	Owner                string
-	SessionActive        bool
-	DesiredShards        int
 	OwnedShards          int
 	ActiveShards         int
 	LoadingShards        int
@@ -242,8 +196,6 @@ type Stats struct {
 	DroppedDispatches    uint64
 	LocalSendFailures    uint64
 	RemoteDispatchErrors uint64
-	SessionRenewFailures uint64
-	SessionLosses        uint64
 	ResyncCount          uint64
 	InvalidRecurringJobs uint64
 }
@@ -252,10 +204,7 @@ type Stats struct {
 type SchedulerOptions struct {
 	ShardCount           uint32
 	OwnerRingSalt        string
-	SessionTTL           time.Duration
-	SessionRenewInterval time.Duration
-	LeaseSafetyMargin    time.Duration
-	ReconcileInterval    time.Duration
+	RetryInterval        time.Duration
 	SyncInterval         time.Duration
 	SlotFlushInterval    time.Duration
 	OperationTimeout     time.Duration
@@ -288,27 +237,8 @@ func (o SchedulerOptions) WithDefaults() SchedulerOptions {
 	if o.OwnerRingSalt == "" {
 		o.OwnerRingSalt = "extensions_cron_owner"
 	}
-	if o.SessionTTL <= 0 {
-		o.SessionTTL = 60 * time.Second
-	}
-	if o.SessionRenewInterval <= 0 {
-		// Peers learn membership changes on renewal, so this bounds the handoff gap after a node leaves.
-		o.SessionRenewInterval = 5 * time.Second
-	}
-	if o.LeaseSafetyMargin <= 0 {
-		o.LeaseSafetyMargin = 5 * time.Second
-	}
-	if o.LeaseSafetyMargin >= o.SessionTTL {
-		o.LeaseSafetyMargin = o.SessionTTL / 4
-	}
-	if o.SessionRenewInterval >= o.SessionTTL-o.LeaseSafetyMargin {
-		o.SessionRenewInterval = (o.SessionTTL - o.LeaseSafetyMargin) / 2
-		if o.SessionRenewInterval <= 0 {
-			o.SessionRenewInterval = time.Second
-		}
-	}
-	if o.ReconcileInterval <= 0 {
-		o.ReconcileInterval = 3 * time.Second
+	if o.RetryInterval <= 0 {
+		o.RetryInterval = 3 * time.Second
 	}
 	if o.SyncInterval <= 0 {
 		o.SyncInterval = 5 * time.Second

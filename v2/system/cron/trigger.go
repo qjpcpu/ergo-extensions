@@ -171,16 +171,6 @@ func (q *boundedDispatchQueue) Push(item DispatchItem, inFlight int) bool {
 	return true
 }
 
-// Clear discards all queued items and clears references for GC.
-func (q *boundedDispatchQueue) Clear() {
-	for i := 0; i < q.count; i++ {
-		idx := (q.head + i) % q.cap
-		q.buf[idx] = DispatchItem{}
-	}
-	q.head = 0
-	q.count = 0
-}
-
 // PopBatch pops up to maxItems consecutive items with the same Once flag from the head of the queue,
 // keeping FIFO order while allowing exact per-kind success accounting.
 func (q *boundedDispatchQueue) PopBatch(maxItems int) []DispatchItem {

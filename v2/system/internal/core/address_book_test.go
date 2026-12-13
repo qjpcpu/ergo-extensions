@@ -216,3 +216,23 @@ func BenchmarkAddressBookLocateParallel(b *testing.B) {
 		}
 	})
 }
+
+func TestAddressBookNumericSuffixesConverge(t *testing.T) {
+	const a, b gen.Atom = "cron@10.0.0.1", "cron@10.0.0.11"
+	left, right := NewAddressBook(), NewAddressBook()
+	left.SetAvailableNodes(NewNodeList(a))
+	right.SetAvailableNodes(NewNodeList(b))
+	left.SetAvailableNodes(NewNodeList(a, b))
+	right.SetAvailableNodes(NewNodeList(a, b))
+	for i := 0; i < 4096; i++ {
+		key := gen.Atom(fmt.Sprintf("extensions_cron_owner:cron-shard:%d", i))
+		if left.PickNode(key) != right.PickNode(key) {
+			t.Fatalf("owners disagree for %s", key)
+		}
+	}
+	left.SetAvailableNodes(NewNodeList(a))
+	right.SetAvailableNodes(NewNodeList(b))
+	if left.PickNode("job") != a || right.PickNode("job") != b {
+		t.Fatal("wrong owner after removal")
+	}
+}

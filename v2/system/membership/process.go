@@ -207,6 +207,7 @@ func (m *membership) refresh() error {
 		return err
 	}
 	if m.topologyDirty || m.notifiedVersion != m.book.NodesVersion() {
+		_ = m.Send(gen.Atom("extensions_cron"), core.MessageTopologyUpdated{})
 		if err := m.Send(gen.Atom("extensions_daemon"), core.MessageTopologyUpdated{}); err != nil {
 			return err
 		}

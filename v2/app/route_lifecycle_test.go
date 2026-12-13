@@ -245,9 +245,12 @@ func TestDaemonReplacesLeaseFromPriorNodeIncarnation(t *testing.T) {
 	}
 	defer node.Stop()
 	awaitRouteCondition(t, func() bool {
+		if inits.Load() != 1 {
+			return false
+		}
 		pid, err := node.ProcessPID(name)
 		routed, found, lookupErr := node.ActorRoutes().Locate(context.Background(), name)
-		return err == nil && lookupErr == nil && found && routed == pid && routed != old && inits.Load() == 1
+		return err == nil && lookupErr == nil && found && routed == pid && routed != old
 	})
 	if inits.Load() != 1 {
 		t.Fatalf("Init count: %d", inits.Load())
