@@ -1206,6 +1206,42 @@ func TestWatermarkWaitsForRoutedTriggersToLeaveDispatch(t *testing.T) {
 	}, "watermark advances once triggers are delivered")
 }
 
+func TestShardHandoffRefiresInFlightSlot(t *testing.T) {
+	clk := newTestClock(time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC))
+	store := NewMemoryStore().WithClock(clk.Now)
+	opts := drainTestOptions(clk, TriggerFunc(func(ctx context.Context, _ gen.Process, _ RouteLocator, items []DispatchItem) (int, int, error) {
+		<-ctx.Done()
+		return 0, len(items), ctx.Err()
+	}))
+	opts.ShardCount = 8
+	opts.DispatchTimeout = time.Minute
+	for id := uint32(0); id < opts.ShardCount; id++ {
+		store.PutOnce(OnceJob{ID: fmt.Sprint(id), Shard: id, Slot: SlotOf(clk.Now()), TargetKind: TargetActorRoute, Target: "sink"})
+	}
+
+	first := startTestNode(t, "handoff-first@localhost")
+	pid, err := first.Spawn(Factory(store, nil, opts), gen.ProcessOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitCond(t, 3*time.Second, func() bool {
+		return getStats(t, first, pid).InFlightDispatches == int(opts.ShardCount)
+	}, "one trigger in flight per shard")
+
+	second := startTestNode(t, "handoff-second@localhost")
+	opts.Trigger = TriggerFunc(func(_ context.Context, _ gen.Process, _ RouteLocator, items []DispatchItem) (int, int, error) {
+		return len(items), 0, nil
+	})
+	next, err := second.Spawn(Factory(store, nil, opts), gen.ProcessOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitCond(t, 3*time.Second, func() bool {
+		st := getStats(t, second, next)
+		return st.ActiveShards > 0 && st.ActiveShards == st.DesiredShards && st.OnceDispatchedTotal == uint64(st.ActiveShards)
+	}, "new owner refired the current slot for every transferred shard")
+}
+
 // Drain finishes the current minute's routed backlog, then the scheduler starts no new minute.
 func TestDrainDeliversBacklogAndStopsProducing(t *testing.T) {
 	clk := newTestClock(time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC))

@@ -679,7 +679,7 @@ func (p *Process) reconcileShards() {
 		}
 		slot := int64(-1)
 		if sh.state == shardActive && sh.lastSlot >= 0 {
-			slot = sh.lastSlot
+			slot = p.persistableSlot(id, sh)
 		}
 		delete(p.shards, id)
 		delete(p.catchUpInFlight, id)
